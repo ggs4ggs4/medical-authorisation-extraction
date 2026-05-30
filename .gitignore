@@ -1,0 +1,27 @@
+﻿# Python runtime
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Local outputs and generated artifacts
+outputs/
+
+# Local datasets / binaries
+Data_PsO_ADS_Track/
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+*.swo

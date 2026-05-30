@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pa-policy-extraction"
+version = "0.1.0"
+description = "Evidence-first PA policy extraction pipeline"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "pandas>=2.2.0",
+  "openpyxl>=3.1.0",
+  "PyYAML>=6.0.0",
+  "pymupdf>=1.24.0",
+  "pdfplumber>=0.11.0",
+  "numpy>=1.25.0",
+  "scikit-learn>=1.4.0",
+  "rapidfuzz>=3.9.0",
+  "networkx>=3.3",
+  "tqdm>=4.66.0",
+  "requests>=2.32.0",
+]
+
+[project.optional-dependencies]
+llm = [
+  "google-genai>=1.0.0",
+]
+
+[project.scripts]
+pa-extract = "pa_policy_extraction.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
