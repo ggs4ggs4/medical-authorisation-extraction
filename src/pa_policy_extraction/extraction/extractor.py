@@ -171,6 +171,7 @@ RETRIEVAL_ROUTE_PRIORITIES = {
 PASS_PLAN = [
     {
         "name": "pass1_broad",
+        "agentic_selector": False,
         "max_snippets_per_family": 7,
         "max_snippets_per_field": 4,
         "max_total_snippets": 40,
@@ -178,6 +179,7 @@ PASS_PLAN = [
     },
     {
         "name": "pass2_targeted",
+        "agentic_selector": False,
         "max_snippets_per_family": 9,
         "max_snippets_per_field": 4,
         "max_total_snippets": 34,
@@ -185,6 +187,7 @@ PASS_PLAN = [
     },
     {
         "name": "pass3_recovery",
+        "agentic_selector": True,
         "max_snippets_per_family": 11,
         "max_snippets_per_field": 5,
         "max_total_snippets": 46,
@@ -410,16 +413,28 @@ class ExtractionEngine:
                 max_snippets_per_field=int(pass_cfg["max_snippets_per_field"]),
             )
 
-            selector_map, selector_meta = self._run_evidence_selector(
-                client=client,
-                types_mod=types_mod,
-                filename=filename,
-                brand=brand,
-                indication=indication,
-                pass_name=str(pass_cfg["name"]),
-                target_fields=target_fields,
-                field_packets=field_packets,
-            )
+            selector_map: dict[str, list[str]] = {}
+            selector_meta: dict[str, Any] = {
+                "success": False,
+                "failure_reason": "selector_not_enabled_for_pass",
+                "selected_total": 0,
+                "missing_fields": list(target_fields),
+                "latency_ms": 0,
+                "candidate_count": 0,
+                "prompt_chars": 0,
+                "response_text_chars": 0,
+            }
+            if bool(pass_cfg.get("agentic_selector", False)):
+                selector_map, selector_meta = self._run_evidence_selector(
+                    client=client,
+                    types_mod=types_mod,
+                    filename=filename,
+                    brand=brand,
+                    indication=indication,
+                    pass_name=str(pass_cfg["name"]),
+                    target_fields=target_fields,
+                    field_packets=field_packets,
+                )
 
             llm_context, ctx_stats = self._build_llm_context(
                 field_packets=field_packets,
@@ -467,6 +482,7 @@ class ExtractionEngine:
                 "target_fields": target_fields,
                 "context_stats": ctx_stats,
                 "prompt_chars": len(prompt),
+                "selector_enabled": bool(pass_cfg.get("agentic_selector", False)),
                 "selector_success": selector_meta.get("success", False),
                 "selector_selected_total": selector_meta.get("selected_total", 0),
                 "selector_missing_fields": selector_meta.get("missing_fields", []),
@@ -500,10 +516,11 @@ class ExtractionEngine:
             if pass_meta.get("parse_mode"):
                 parse_modes.append(str(pass_meta["parse_mode"]))
             usage_passes.append(pass_meta.get("usage_metadata"))
-            total_latency += int(selector_meta.get("latency_ms") or 0)
-            total_candidates += int(selector_meta.get("candidate_count") or 0)
-            total_prompt_chars += int(selector_meta.get("prompt_chars") or 0)
-            total_response_chars += int(selector_meta.get("response_text_chars") or 0)
+            if bool(pass_cfg.get("agentic_selector", False)):
+                total_latency += int(selector_meta.get("latency_ms") or 0)
+                total_candidates += int(selector_meta.get("candidate_count") or 0)
+                total_prompt_chars += int(selector_meta.get("prompt_chars") or 0)
+                total_response_chars += int(selector_meta.get("response_text_chars") or 0)
 
             pass_record["success"] = True
             pass_record["candidate_count"] = pass_meta.get("candidate_count")
