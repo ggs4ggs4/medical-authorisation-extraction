@@ -22,6 +22,7 @@ from pa_policy_extraction.scoring.access_score import AccessScorer
 from pa_policy_extraction.utils.io import append_jsonl, ensure_dir, write_json, write_jsonl
 from pa_policy_extraction.utils.logging import get_logger
 from pa_policy_extraction.orchestration.sanity import run_sanity_suite
+from pa_policy_extraction.validation.llm_critic import LLMCriticAgent
 from pa_policy_extraction.validation.repair import propose_repair_actions
 from pa_policy_extraction.validation.validators import DeterministicValidator
 
@@ -46,6 +47,7 @@ class PipelineRunner:
         self.chunk_builder = ChunkSectionBuilder(config.chunking)
         self.dict_builder = DictionaryBuilder(enable_rxnorm=config.runtime.enable_rxnorm)
         self.validator = DeterministicValidator()
+        self.critic = LLMCriticAgent(model_name=config.models.adjudicator)
         self.fact_graph_builder = FactGraphBuilder()
         self.scorer = AccessScorer(config.scoring)
         self.outputs_dir = ensure_dir(config.paths.outputs_dir)
@@ -236,39 +238,44 @@ class PipelineRunner:
             indication=self.config.runtime.indication_default,
             packets_by_family=packets,
         )
-        append_jsonl(self.audit_dir / "model_outputs.jsonl", extraction.to_dict())
-        llm_trace = extraction.raw_output.get("llm_trace", {})
-        append_jsonl(
-            self.audit_dir / "llm_trace.jsonl",
-            {
-                "filename": target.filename,
-                "brand": target.brand,
-                "model_name": extraction.model_name,
-                "llm_called": llm_trace.get("llm_called"),
-                "llm_success": llm_trace.get("llm_success"),
-                "fallback_reason": llm_trace.get("fallback_reason", ""),
-                "fallback_reason_detail": llm_trace.get("fallback_reason_detail", ""),
-                "llm_fields_used_count": llm_trace.get("llm_fields_used_count"),
-                "heuristic_fields_used_count": llm_trace.get("heuristic_fields_used_count"),
-                "field_sources": llm_trace.get("field_sources", {}),
-                "llm_payload_keys": llm_trace.get("llm_payload_keys", []),
-                "llm_diagnostics": llm_trace.get("llm_diagnostics", {}),
-                "llm_meta": extraction.raw_output.get("llm_meta", {}),
-            },
-        )
-        LOGGER.info(
-            "LLM status | file=%s | brand=%s | called=%s | success=%s | llm_used=%s | heuristic_used=%s | fallback=%s",
-            target.filename,
-            target.brand,
-            llm_trace.get("llm_called"),
-            llm_trace.get("llm_success"),
-            llm_trace.get("llm_fields_used_count"),
-            llm_trace.get("heuristic_fields_used_count"),
-            llm_trace.get("fallback_reason", ""),
-        )
+        self._append_model_and_trace_audit(target=target, extraction=extraction, run_label="initial")
 
         validation = self.validator.validate(extraction, evidence_maps)
         repair = propose_repair_actions(validation)
+
+        critic_outcome = self.critic.run(
+            target=target,
+            brand_aliases=aliases,
+            index=index,
+            extractor=extractor,
+            validator=self.validator,
+            extraction=extraction,
+            validation=validation,
+            repair=repair,
+            packets=packets,
+            evidence_maps=evidence_maps,
+        )
+        append_jsonl(self.audit_dir / "llm_validator_report.jsonl", critic_outcome.report)
+        if critic_outcome.used_candidate:
+            extraction = critic_outcome.extraction
+            validation = critic_outcome.validation
+            repair = critic_outcome.repair
+            packets = critic_outcome.packets
+            evidence_maps = critic_outcome.evidence_maps
+            self._append_model_and_trace_audit(target=target, extraction=extraction, run_label="critic_rerun")
+            LOGGER.info(
+                "Critic accepted candidate | file=%s | brand=%s | validation=%s",
+                target.filename,
+                target.brand,
+                validation.status,
+            )
+        else:
+            LOGGER.info(
+                "Critic kept baseline | file=%s | brand=%s | reason=%s",
+                target.filename,
+                target.brand,
+                critic_outcome.report.get("skip_reason", "candidate_not_better"),
+            )
 
         facts, derived = self.fact_graph_builder.commit_row(extraction, validation)
         self.fact_graph_builder.append_row_artifacts(self.audit_dir, facts, derived)
@@ -322,6 +329,12 @@ class PipelineRunner:
             "validation_status": validation.status,
             "validation_issues": [asdict(x) for x in validation.issues],
             "repair_plan": repair,
+            "critic_status": {
+                "invoked": bool(critic_outcome.report.get("invoked", False)),
+                "candidate_used": bool(critic_outcome.report.get("candidate_used", False)),
+                "trigger_reasons": critic_outcome.report.get("trigger_reasons", []),
+                "skip_reason": critic_outcome.report.get("skip_reason", ""),
+            },
             "score": score_result.to_dict(),
         }
         append_jsonl(self.audit_dir / "audit_rows.jsonl", audit_row)
@@ -355,6 +368,40 @@ class PipelineRunner:
                 }
             )
         pd.DataFrame(rows).to_csv(self.report_dir / "parser_report.csv", index=False)
+
+    def _append_model_and_trace_audit(self, target: SubmissionRow, extraction: Any, run_label: str) -> None:
+        append_jsonl(self.audit_dir / "model_outputs.jsonl", extraction.to_dict())
+        llm_trace = extraction.raw_output.get("llm_trace", {})
+        append_jsonl(
+            self.audit_dir / "llm_trace.jsonl",
+            {
+                "filename": target.filename,
+                "brand": target.brand,
+                "run_label": run_label,
+                "model_name": extraction.model_name,
+                "llm_called": llm_trace.get("llm_called"),
+                "llm_success": llm_trace.get("llm_success"),
+                "fallback_reason": llm_trace.get("fallback_reason", ""),
+                "fallback_reason_detail": llm_trace.get("fallback_reason_detail", ""),
+                "llm_fields_used_count": llm_trace.get("llm_fields_used_count"),
+                "heuristic_fields_used_count": llm_trace.get("heuristic_fields_used_count"),
+                "field_sources": llm_trace.get("field_sources", {}),
+                "llm_payload_keys": llm_trace.get("llm_payload_keys", []),
+                "llm_diagnostics": llm_trace.get("llm_diagnostics", {}),
+                "llm_meta": extraction.raw_output.get("llm_meta", {}),
+            },
+        )
+        LOGGER.info(
+            "LLM status | file=%s | brand=%s | run=%s | called=%s | success=%s | llm_used=%s | heuristic_used=%s | fallback=%s",
+            target.filename,
+            target.brand,
+            run_label,
+            llm_trace.get("llm_called"),
+            llm_trace.get("llm_success"),
+            llm_trace.get("llm_fields_used_count"),
+            llm_trace.get("heuristic_fields_used_count"),
+            llm_trace.get("fallback_reason", ""),
+        )
 
 
 def _coerce_result_row(raw_fields: dict[str, Any]) -> dict[str, Any]:

@@ -4,13 +4,13 @@ import datetime as dt
 import difflib
 import json
 import logging
-import os
 import re
 import time
 from typing import Any
 
 from pa_policy_extraction.models import ExtractionResult, FieldValue
 from pa_policy_extraction.utils.logging import get_logger
+from pa_policy_extraction.utils.secrets import resolve_google_api_key
 from pa_policy_extraction.utils.text import normalize_key, normalize_space
 
 from .heuristic_extractor import HeuristicExtractor
@@ -214,10 +214,12 @@ class ExtractionEngine:
         packets_by_family: dict[str, dict[str, Any]],
     ) -> ExtractionResult:
         heuristic_result = self.heuristic.extract_all_fields(filename, brand, indication, packets_by_family)
+        api_key, api_key_source = resolve_google_api_key()
         trace = {
             "timestamp_utc": dt.datetime.utcnow().isoformat(),
             "enable_llm": self.enable_llm,
-            "api_key_present": bool(os.getenv("GOOGLE_API_KEY")),
+            "api_key_present": bool(api_key),
+            "api_key_source": api_key_source,
             "model_requested": self.model_name,
             "llm_called": False,
             "llm_success": False,
@@ -235,13 +237,13 @@ class ExtractionEngine:
             heuristic_result.raw_output = {"llm_trace": trace}
             return heuristic_result
 
-        if not os.getenv("GOOGLE_API_KEY"):
+        if not api_key:
             trace["fallback_reason"] = "missing_google_api_key"
             heuristic_result.raw_output = {"llm_trace": trace}
             return heuristic_result
 
         self._last_llm_diagnostics = {}
-        llm_out = self._try_gemini_extraction(filename, brand, indication, packets_by_family)
+        llm_out = self._try_gemini_extraction(filename, brand, indication, packets_by_family, api_key=api_key)
         trace["llm_called"] = True
         trace["llm_diagnostics"] = dict(self._last_llm_diagnostics)
         if llm_out is None:
@@ -308,6 +310,7 @@ class ExtractionEngine:
         brand: str,
         indication: str,
         packets_by_family: dict[str, dict[str, Any]],
+        api_key: str,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         diagnostics: dict[str, Any] = {
             "model": self.model_name,
@@ -328,7 +331,7 @@ class ExtractionEngine:
             return None
 
         try:
-            client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+            client = genai.Client(api_key=api_key)
             llm_out = self._run_multi_pass_extraction(
                 client=client,
                 types_mod=types,
