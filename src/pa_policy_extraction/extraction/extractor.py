@@ -106,6 +106,39 @@ NEGATIVE_SNIPPET_KEYWORDS = [
     "dosage and administration",
 ]
 
+GLOBAL_NOISE_KEYWORDS = [
+    "systematic review",
+    "cochrane",
+    "uptodate",
+    "study authors",
+    "double blind",
+    "randomized trial",
+]
+
+FIELD_SECTION_ALLOW = {
+    "Age": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization", "continuation"},
+    "Step Therapy Requirements Documented in Policy": {"step_therapy", "approval_criteria", "coverage_criteria", "initial_authorization"},
+    "Number of Steps through Brands": {"step_therapy", "approval_criteria", "coverage_criteria", "initial_authorization"},
+    "Number of Steps through Generic": {"step_therapy", "approval_criteria", "coverage_criteria", "initial_authorization"},
+    "Step through-Phototherapy": {"step_therapy", "approval_criteria", "coverage_criteria", "initial_authorization"},
+    "TB Test required": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization"},
+    "Quantity Limits": {"quantity_limit", "formulary_table", "approval_criteria"},
+    "Specialist Types": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization"},
+    "Initial Authorization Duration(in-months)": {"initial_authorization", "approval_criteria", "coverage_criteria"},
+    "Reauthorization Duration(in-months)": {"reauthorization", "continuation", "approval_criteria"},
+    "Reauthorization Required": {"reauthorization", "continuation", "approval_criteria"},
+    "Reauthorization Requirements Documented in Policy": {"reauthorization", "continuation", "approval_criteria"},
+}
+
+FIELD_REQUIRED_HINTS = {
+    "Specialist Types": ["specialist", "prescriber", "consultation", "dermatologist", "rheumatologist", "gastroenterologist"],
+    "Initial Authorization Duration(in-months)": ["initial authorization", "authorization", "approved for", "month"],
+    "Reauthorization Duration(in-months)": ["reauthorization", "renewal", "continuation", "month"],
+    "Reauthorization Required": ["reauthorization", "renewal", "continuation"],
+    "Reauthorization Requirements Documented in Policy": ["positive clinical response", "continuation criteria", "chart notes"],
+    "TB Test required": ["tb", "tuberculosis", "latent tb", "screening", "test"],
+}
+
 SECTION_TYPE_PRIORITIES = {
     "approval_criteria": 0.42,
     "coverage_criteria": 0.40,
@@ -139,18 +172,21 @@ PASS_PLAN = [
     {
         "name": "pass1_broad",
         "max_snippets_per_family": 7,
+        "max_snippets_per_field": 4,
         "max_total_snippets": 40,
         "max_context_chars": 95000,
     },
     {
         "name": "pass2_targeted",
         "max_snippets_per_family": 9,
+        "max_snippets_per_field": 4,
         "max_total_snippets": 34,
         "max_context_chars": 90000,
     },
     {
         "name": "pass3_recovery",
         "max_snippets_per_family": 11,
+        "max_snippets_per_field": 5,
         "max_total_snippets": 46,
         "max_context_chars": 120000,
     },
@@ -368,9 +404,27 @@ class ExtractionEngine:
                 target_fields=target_fields,
                 max_snippets_per_family=int(pass_cfg["max_snippets_per_family"]),
             )
-            llm_context, ctx_stats = self._build_llm_context(
+            field_packets = self._build_field_packets(
                 ranked_packets=ranked_packets,
                 target_fields=target_fields,
+                max_snippets_per_field=int(pass_cfg["max_snippets_per_field"]),
+            )
+
+            selector_map, selector_meta = self._run_evidence_selector(
+                client=client,
+                types_mod=types_mod,
+                filename=filename,
+                brand=brand,
+                indication=indication,
+                pass_name=str(pass_cfg["name"]),
+                target_fields=target_fields,
+                field_packets=field_packets,
+            )
+
+            llm_context, ctx_stats = self._build_llm_context(
+                field_packets=field_packets,
+                target_fields=target_fields,
+                selector_map=selector_map,
                 max_total_snippets=int(pass_cfg["max_total_snippets"]),
                 max_context_chars=int(pass_cfg["max_context_chars"]),
             )
@@ -413,6 +467,9 @@ class ExtractionEngine:
                 "target_fields": target_fields,
                 "context_stats": ctx_stats,
                 "prompt_chars": len(prompt),
+                "selector_success": selector_meta.get("success", False),
+                "selector_selected_total": selector_meta.get("selected_total", 0),
+                "selector_missing_fields": selector_meta.get("missing_fields", []),
             }
 
             if call_out is None:
@@ -443,6 +500,10 @@ class ExtractionEngine:
             if pass_meta.get("parse_mode"):
                 parse_modes.append(str(pass_meta["parse_mode"]))
             usage_passes.append(pass_meta.get("usage_metadata"))
+            total_latency += int(selector_meta.get("latency_ms") or 0)
+            total_candidates += int(selector_meta.get("candidate_count") or 0)
+            total_prompt_chars += int(selector_meta.get("prompt_chars") or 0)
+            total_response_chars += int(selector_meta.get("response_text_chars") or 0)
 
             pass_record["success"] = True
             pass_record["candidate_count"] = pass_meta.get("candidate_count")
@@ -567,6 +628,219 @@ class ExtractionEngine:
         except Exception:  # noqa: BLE001
             return None
 
+    def _run_evidence_selector(
+        self,
+        client: Any,
+        types_mod: Any,
+        filename: str,
+        brand: str,
+        indication: str,
+        pass_name: str,
+        target_fields: list[str],
+        field_packets: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, list[str]], dict[str, Any]]:
+        default_map = {
+            field_name: [str(s.get("canonical_id", "")) for s in field_packets.get(field_name, {}).get("snippets", [])[:2]]
+            for field_name in target_fields
+        }
+        selector_prompt = self._build_selector_prompt(
+            filename=filename,
+            brand=brand,
+            indication=indication,
+            pass_name=pass_name,
+            target_fields=target_fields,
+            field_packets=field_packets,
+        )
+        call_out = self._call_gemini_selector_json(
+            client=client,
+            types_mod=types_mod,
+            prompt=selector_prompt,
+            target_fields=target_fields,
+        )
+        if call_out is None:
+            meta = {
+                "success": False,
+                "failure_reason": "selector_request_or_parse_failure",
+                "selected_total": sum(len(v) for v in default_map.values()),
+                "missing_fields": [f for f in target_fields if not default_map.get(f)],
+                "latency_ms": 0,
+                "candidate_count": 0,
+                "prompt_chars": len(selector_prompt),
+                "response_text_chars": 0,
+            }
+            LOGGER.warning(
+                "LLM selector failed | file=%s | brand=%s | pass=%s | fallback=heuristic_top_snippets",
+                filename,
+                brand,
+                pass_name,
+            )
+            return default_map, meta
+
+        payload, meta = call_out
+        selection_map = self._normalize_selector_payload(
+            payload=payload,
+            target_fields=target_fields,
+            field_packets=field_packets,
+        )
+        selected_total = sum(len(v) for v in selection_map.values())
+        if selected_total == 0:
+            LOGGER.warning(
+                "LLM selector empty output | file=%s | brand=%s | pass=%s | fallback=heuristic_top_snippets",
+                filename,
+                brand,
+                pass_name,
+            )
+            selection_map = default_map
+            meta["success"] = False
+            meta["failure_reason"] = "selector_empty"
+            selected_total = sum(len(v) for v in selection_map.values())
+        else:
+            meta["success"] = True
+            meta["failure_reason"] = ""
+
+        meta["selected_total"] = selected_total
+        meta["missing_fields"] = [f for f in target_fields if not selection_map.get(f)]
+        LOGGER.debug(
+            "LLM selector summary | file=%s | brand=%s | pass=%s | selected_total=%s | missing_fields=%s",
+            filename,
+            brand,
+            pass_name,
+            selected_total,
+            ",".join(meta["missing_fields"]),
+        )
+        for field_name in target_fields:
+            selected_ids = selection_map.get(field_name, [])
+            LOGGER.debug(
+                "LLM selector field | file=%s | brand=%s | pass=%s | field=%s | selected=%s | ids=%s",
+                filename,
+                brand,
+                pass_name,
+                field_name,
+                len(selected_ids),
+                ",".join(selected_ids),
+            )
+        return selection_map, meta
+
+    def _call_gemini_selector_json(
+        self,
+        client: Any,
+        types_mod: Any,
+        prompt: str,
+        target_fields: list[str],
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "selections": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": {"type": "string"},
+                            "snippet_ids": {"type": "array", "items": {"type": "string"}},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["field", "snippet_ids"],
+                    },
+                }
+            },
+            "required": ["selections"],
+        }
+        try:
+            started = time.perf_counter()
+            response = client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types_mod.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=schema,
+                    temperature=0.0,
+                ),
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            candidate_count = len(getattr(response, "candidates", []) or [])
+            payload: dict[str, Any] | None = None
+            parse_mode = "none"
+            raw_text = ""
+            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
+                payload = getattr(response, "parsed")
+                parse_mode = "parsed_attr"
+            else:
+                try:
+                    raw_text = str(getattr(response, "text", "") or "")
+                except Exception:  # noqa: BLE001
+                    raw_text = ""
+                if raw_text.strip():
+                    payload = self._parse_json_loose(raw_text)
+                    parse_mode = "text_json"
+            if payload is None:
+                return None
+            filtered = self._normalize_selector_payload(
+                payload=payload,
+                target_fields=target_fields,
+                field_packets={},
+            )
+            meta = {
+                "candidate_count": candidate_count,
+                "usage_metadata": self._safe_model_dump(getattr(response, "usage_metadata", None)),
+                "latency_ms": latency_ms,
+                "parse_mode": parse_mode,
+                "prompt_chars": len(prompt),
+                "response_text_chars": len(raw_text),
+            }
+            return {"selections": [{"field": k, "snippet_ids": v} for k, v in filtered.items()]}, meta
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _normalize_selector_payload(
+        self,
+        payload: dict[str, Any],
+        target_fields: list[str],
+        field_packets: dict[str, dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {field_name: [] for field_name in target_fields}
+        if not isinstance(payload, dict):
+            return out
+        selections = payload.get("selections")
+        if isinstance(selections, list):
+            for item in selections:
+                if not isinstance(item, dict):
+                    continue
+                field_raw = str(item.get("field", ""))
+                field_name = self._resolve_field_name(field_raw, target_fields)
+                if not field_name:
+                    continue
+                ids = item.get("snippet_ids", [])
+                if not isinstance(ids, list):
+                    continue
+                cleaned: list[str] = []
+                for sid in ids:
+                    sid_txt = str(sid).strip()
+                    if sid_txt and sid_txt not in cleaned:
+                        cleaned.append(sid_txt)
+                    if len(cleaned) >= 3:
+                        break
+                out[field_name] = cleaned
+        else:
+            # Backward-compatible relaxed parse: payload may directly map field->ids
+            for key, value in payload.items():
+                field_name = self._resolve_field_name(str(key), target_fields)
+                if not field_name:
+                    continue
+                if isinstance(value, list):
+                    out[field_name] = [str(v).strip() for v in value if str(v).strip()][:3]
+
+        # Keep only IDs that exist in the packet when packet data is provided.
+        if field_packets:
+            for field_name in list(out.keys()):
+                allowed_ids = {
+                    str(snippet.get("canonical_id", ""))
+                    for snippet in field_packets.get(field_name, {}).get("snippets", [])
+                    if str(snippet.get("canonical_id", ""))
+                }
+                out[field_name] = [sid for sid in out[field_name] if sid in allowed_ids][:3]
+        return out
+
     def _fields_still_missing(self, payload: dict[str, Any]) -> list[str]:
         missing: list[str] = []
         for field_name in TARGET_FIELDS:
@@ -631,12 +905,24 @@ class ExtractionEngine:
             scored.sort(key=lambda x: x.get("llm_rank_score", 0.0), reverse=True)
             deduped: list[dict[str, Any]] = []
             seen = set()
+            page_counts: dict[int, int] = {}
+            section_counts: dict[str, int] = {}
             for snippet in scored:
                 text_key = normalize_key(str(snippet.get("text", "")))
                 if not text_key or text_key in seen:
                     continue
+                page = snippet.get("page")
+                section_id = str(snippet.get("section_id", ""))
+                if isinstance(page, int) and page_counts.get(page, 0) >= 2:
+                    continue
+                if section_id and section_counts.get(section_id, 0) >= 2:
+                    continue
                 seen.add(text_key)
                 deduped.append(snippet)
+                if isinstance(page, int):
+                    page_counts[page] = page_counts.get(page, 0) + 1
+                if section_id:
+                    section_counts[section_id] = section_counts.get(section_id, 0) + 1
                 if len(deduped) >= max_snippets_per_family:
                     break
 
@@ -695,6 +981,15 @@ class ExtractionEngine:
         section_type = normalize_key(str(snippet.get("section_type", "unknown")))
         score += SECTION_TYPE_PRIORITIES.get(section_type, 0.0)
 
+        allowed_sections = set()
+        for field_name in scoped_fields:
+            allowed_sections.update(FIELD_SECTION_ALLOW.get(field_name, set()))
+        if allowed_sections:
+            if section_type in allowed_sections:
+                score += 0.25
+            else:
+                score -= 0.65
+
         scope_hint = normalize_key(str(snippet.get("scope_hint", "unknown")))
         score += SCOPE_PRIORITIES.get(scope_hint, 0.0)
 
@@ -714,10 +1009,23 @@ class ExtractionEngine:
                 keyword_hits += 1
         score += min(keyword_hits, 8) * 0.23
 
+        for field_name in scoped_fields:
+            hints = FIELD_REQUIRED_HINTS.get(field_name, [])
+            if not hints:
+                continue
+            hit_count = sum(1 for hint in hints if normalize_key(hint) in text_norm)
+            if hit_count == 0:
+                score -= 0.20
+            else:
+                score += min(hit_count, 3) * 0.12
+
         penalty = 0.0
         for marker in NEGATIVE_SNIPPET_KEYWORDS:
             if marker in text_norm:
                 penalty += 0.21
+        for marker in GLOBAL_NOISE_KEYWORDS:
+            if marker in text_norm:
+                penalty += 0.26
         if len(text) > 1500:
             penalty += 0.30
         if len(text) < 35:
@@ -725,80 +1033,192 @@ class ExtractionEngine:
 
         return score - penalty
 
-    def _build_llm_context(
+    def _build_field_packets(
         self,
         ranked_packets: dict[str, dict[str, Any]],
         target_fields: list[str],
+        max_snippets_per_field: int,
+    ) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for field_name in target_fields:
+            family = FIELD_FAMILY.get(field_name)
+            if not family:
+                continue
+            packet = ranked_packets.get(family, {})
+            snippets = packet.get("snippets", [])
+            scored: list[dict[str, Any]] = []
+            for snippet in snippets:
+                snippet_copy = dict(snippet)
+                field_score = self._score_snippet_for_field(field_name=field_name, snippet=snippet_copy)
+                snippet_copy["field_rank_score"] = round(field_score, 6)
+                scored.append(snippet_copy)
+
+            scored.sort(key=lambda x: x.get("field_rank_score", 0.0), reverse=True)
+            selected: list[dict[str, Any]] = []
+            seen_text = set()
+            page_counts: dict[int, int] = {}
+            section_counts: dict[str, int] = {}
+            for snippet in scored:
+                text_key = normalize_key(str(snippet.get("text", "")))
+                if not text_key or text_key in seen_text:
+                    continue
+                page = snippet.get("page")
+                section_id = str(snippet.get("section_id", ""))
+                if isinstance(page, int) and page_counts.get(page, 0) >= 2:
+                    continue
+                if section_id and section_counts.get(section_id, 0) >= 1:
+                    continue
+                selected.append(snippet)
+                seen_text.add(text_key)
+                if isinstance(page, int):
+                    page_counts[page] = page_counts.get(page, 0) + 1
+                if section_id:
+                    section_counts[section_id] = section_counts.get(section_id, 0) + 1
+                if len(selected) >= max_snippets_per_field:
+                    break
+
+            for idx, snippet in enumerate(selected, start=1):
+                snippet["field_rank_order"] = idx
+
+            out[field_name] = {
+                "family": family,
+                "filename": packet.get("filename"),
+                "brand": packet.get("brand"),
+                "snippets": selected,
+            }
+            if LOGGER.isEnabledFor(logging.DEBUG):
+                LOGGER.debug(
+                    "LLM field packet | field=%s | family=%s | input_snippets=%s | kept=%s",
+                    field_name,
+                    family,
+                    len(snippets),
+                    len(selected),
+                )
+                for rank, snippet in enumerate(selected[:4], start=1):
+                    LOGGER.debug(
+                        "LLM field packet top | field=%s | rank=%s | page=%s | section=%s | score=%.4f | id=%s | text=%s",
+                        field_name,
+                        rank,
+                        snippet.get("page"),
+                        snippet.get("section_type"),
+                        float(snippet.get("field_rank_score", 0.0)),
+                        snippet.get("canonical_id", ""),
+                        self._preview_text(str(snippet.get("text", "")), 200),
+                    )
+        return out
+
+    def _score_snippet_for_field(self, field_name: str, snippet: dict[str, Any]) -> float:
+        family = FIELD_FAMILY.get(field_name, "")
+        score = self._score_snippet_for_fields(family=family, snippet=snippet, scoped_fields=[field_name])
+        text_norm = normalize_key(str(snippet.get("text", "")))
+        if not text_norm:
+            return -9.0
+
+        if field_name in MONTH_FIELDS:
+            if re.search(r"\b\d{1,2}\s*months?\b", text_norm):
+                score += 0.42
+            else:
+                score -= 0.35
+        elif field_name == "Age":
+            if re.search(r"\b(age|years?|older|adult|pediatric)\b", text_norm):
+                score += 0.30
+        elif field_name == "Specialist Types":
+            if any(k in text_norm for k in ["specialist", "prescriber", "consultation", "dermatologist", "rheumatologist", "gastroenterologist"]):
+                score += 0.38
+            else:
+                score -= 0.55
+        elif field_name == "Quantity Limits":
+            if any(k in text_norm for k in ["quantity", "limit", "days supply", "per", "every", "syringe", "vial", "injector"]):
+                score += 0.30
+            else:
+                score -= 0.28
+        elif field_name in {"Step Therapy Requirements Documented in Policy", "Number of Steps through Brands", "Number of Steps through Generic"}:
+            if any(k in text_norm for k in ["intolerance", "contraindication", "failure", "must try", "step", "trial"]):
+                score += 0.32
+            else:
+                score -= 0.22
+
+        if "table header:" in text_norm and field_name in {"Specialist Types", "Reauthorization Requirements Documented in Policy"}:
+            score -= 0.30
+        if "references" in text_norm or "et al" in text_norm:
+            score -= 0.45
+        return score
+
+    def _build_llm_context(
+        self,
+        field_packets: dict[str, dict[str, Any]],
+        target_fields: list[str],
+        selector_map: dict[str, list[str]],
         max_total_snippets: int,
         max_context_chars: int,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        fields_by_family: dict[str, list[str]] = {}
-        for field_name in target_fields:
-            family = FIELD_FAMILY.get(field_name)
-            if family:
-                fields_by_family.setdefault(family, []).append(field_name)
-
-        family_order = sorted(
-            ranked_packets.keys(),
-            key=lambda fam: (0 if fam in fields_by_family else 1, fam),
-        )
-
         used_chars = 0
         used_snippets = 0
-        context_families: dict[str, Any] = {}
+        context_fields: dict[str, Any] = {}
 
-        for family in family_order:
-            packet = ranked_packets.get(family, {})
-            snippets = packet.get("snippets", [])
+        for field_name in target_fields:
+            field_payload = field_packets.get(field_name, {})
+            snippets = field_payload.get("snippets", [])
             if not snippets:
                 continue
-
-            family_rows: list[dict[str, Any]] = []
-            truncated_count = 0
+            selected_ids = selector_map.get(field_name, [])
+            selected_set = {sid for sid in selected_ids if sid}
+            ordered: list[dict[str, Any]] = []
+            if selected_set:
+                ordered.extend([s for s in snippets if s.get("canonical_id", "") in selected_set])
             for snippet in snippets:
+                if snippet in ordered:
+                    continue
+                ordered.append(snippet)
+
+            rows: list[dict[str, Any]] = []
+            truncated_count = 0
+            for snippet in ordered:
                 if used_snippets >= max_total_snippets:
                     break
-                cleaned_text = self._clean_llm_text(
-                    "Step Therapy Requirements Documented in Policy",
-                    str(snippet.get("text", "")),
-                )
+                cleaned_text = self._clean_llm_text(field_name, str(snippet.get("text", "")))
                 was_truncated = False
-                if len(cleaned_text) > 820:
-                    cut = cleaned_text[:820]
+                if len(cleaned_text) > 760:
+                    cut = cleaned_text[:760]
                     sentence_cut = cut.rfind(". ")
-                    if sentence_cut > 300:
+                    if sentence_cut > 260:
                         cut = cut[: sentence_cut + 1]
                     cleaned_text = cut.strip()
                     was_truncated = True
                     truncated_count += 1
+
                 row = {
                     "snippet_id": snippet.get("canonical_id", ""),
                     "page": snippet.get("page"),
                     "section_type": snippet.get("section_type", "unknown"),
                     "scope_hint": snippet.get("scope_hint", "unknown"),
-                    "rank_score": round(float(snippet.get("llm_rank_score", 0.0)), 4),
+                    "rank_score": round(float(snippet.get("field_rank_score", snippet.get("llm_rank_score", 0.0))), 4),
                     "retrieval_reason": snippet.get("retrieval_reason", ""),
                     "text": cleaned_text,
                     "text_truncated": was_truncated,
+                    "selector_picked": snippet.get("canonical_id", "") in selected_set,
                 }
                 row_chars = len(json.dumps(row, ensure_ascii=True))
                 if (used_chars + row_chars) > max_context_chars:
                     break
                 used_chars += row_chars
                 used_snippets += 1
-                family_rows.append(row)
+                rows.append(row)
+                if len(rows) >= 5:
+                    break
 
-            if family_rows:
-                context_families[family] = {
-                    "target_fields": fields_by_family.get(family, []),
-                    "snippets": family_rows,
+            if rows:
+                context_fields[field_name] = {
+                    "family": field_payload.get("family", FIELD_FAMILY.get(field_name, "")),
+                    "snippets": rows,
                 }
                 LOGGER.debug(
-                    "LLM context family | family=%s | target_fields=%s | kept_snippets=%s | truncated_snippets=%s",
-                    family,
-                    ",".join(fields_by_family.get(family, [])),
-                    len(family_rows),
+                    "LLM context field | field=%s | family=%s | kept_snippets=%s | truncated_snippets=%s | selector_picked=%s",
+                    field_name,
+                    field_payload.get("family", FIELD_FAMILY.get(field_name, "")),
+                    len(rows),
                     truncated_count,
+                    sum(1 for row in rows if row.get("selector_picked")),
                 )
 
             if used_snippets >= max_total_snippets or used_chars >= max_context_chars:
@@ -806,10 +1226,10 @@ class ExtractionEngine:
 
         llm_context = {
             "target_fields": target_fields,
-            "families": context_families,
+            "field_packets": context_fields,
         }
         stats = {
-            "families_used": len(context_families),
+            "fields_used": len(context_fields),
             "snippets_used": used_snippets,
             "context_chars": used_chars,
         }
@@ -822,21 +1242,23 @@ class ExtractionEngine:
         pass_name: str,
         llm_context: dict[str, Any],
     ) -> None:
-        families = llm_context.get("families", {})
-        for family, payload in families.items():
+        fields = llm_context.get("field_packets", {})
+        for field_name, payload in fields.items():
             snippets = payload.get("snippets", [])
             for rank, snippet in enumerate(snippets[:4], start=1):
                 LOGGER.debug(
-                    "LLM context top | file=%s | brand=%s | pass=%s | family=%s | rank=%s | page=%s | section=%s | score=%s | truncated=%s | id=%s | text=%s",
+                    "LLM context top | file=%s | brand=%s | pass=%s | field=%s | family=%s | rank=%s | page=%s | section=%s | score=%s | truncated=%s | selector=%s | id=%s | text=%s",
                     filename,
                     brand,
                     pass_name,
-                    family,
+                    field_name,
+                    payload.get("family", ""),
                     rank,
                     snippet.get("page"),
                     snippet.get("section_type"),
                     snippet.get("rank_score"),
                     snippet.get("text_truncated", False),
+                    snippet.get("selector_picked", False),
                     snippet.get("snippet_id"),
                     self._preview_text(str(snippet.get("text", "")), 220),
                 )
@@ -994,6 +1416,17 @@ class ExtractionEngine:
             return fallback.evidence_pages, fallback.evidence_quotes
         return [], quotes
 
+    @staticmethod
+    def _resolve_field_name(raw_name: str, target_fields: list[str]) -> str | None:
+        norm = normalize_key(raw_name)
+        by_norm = {normalize_key(field): field for field in target_fields}
+        if norm in by_norm:
+            return by_norm[norm]
+        close = difflib.get_close_matches(norm, list(by_norm.keys()), n=1, cutoff=0.72)
+        if close:
+            return by_norm[close[0]]
+        return None
+
     def _canonicalize_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             return {}
@@ -1060,6 +1493,32 @@ class ExtractionEngine:
         cleaned = self._clean_llm_text(field_name, str(raw_value))
         if not cleaned:
             return "not_found", True
+        norm_cleaned = normalize_key(cleaned)
+        if field_name in {
+            "Step Therapy Requirements Documented in Policy",
+            "Quantity Limits",
+            "Specialist Types",
+            "Reauthorization Requirements Documented in Policy",
+        } and norm_cleaned in {"yes", "no", "true", "false"}:
+            return "not_found", False
+        if field_name == "Step Therapy Requirements Documented in Policy":
+            if len(cleaned) < 24:
+                return "not_found", False
+            if not any(k in norm_cleaned for k in ["step", "trial", "intolerance", "contraindication", "failure", "required"]):
+                return "not_found", False
+        if field_name == "Reauthorization Requirements Documented in Policy":
+            if len(cleaned) < 24:
+                return "not_found", False
+            if not any(k in norm_cleaned for k in ["response", "continuation", "chart notes", "improvement", "requirements"]):
+                return "not_found", False
+        if field_name == "Specialist Types":
+            if not any(k in norm_cleaned for k in ["dermatologist", "rheumatologist", "gastroenterologist", "specialist", "prescriber"]):
+                return "not_found", False
+        if field_name == "Quantity Limits":
+            if len(cleaned) < 8:
+                return "not_found", False
+            if not any(k in norm_cleaned for k in ["quantity", "limit", "days", "supply", "vial", "syringe", "injector", "dose", "every"]):
+                return "not_found", False
         return cleaned, True
 
     @staticmethod
@@ -1181,6 +1640,48 @@ class ExtractionEngine:
         return raw_val
 
     @staticmethod
+    def _build_selector_prompt(
+        filename: str,
+        brand: str,
+        indication: str,
+        pass_name: str,
+        target_fields: list[str],
+        field_packets: dict[str, dict[str, Any]],
+    ) -> str:
+        selector_context: dict[str, Any] = {}
+        for field_name in target_fields:
+            payload = field_packets.get(field_name, {})
+            snippets = payload.get("snippets", [])
+            rows: list[dict[str, Any]] = []
+            for snippet in snippets[:5]:
+                rows.append(
+                    {
+                        "snippet_id": snippet.get("canonical_id", ""),
+                        "page": snippet.get("page"),
+                        "section_type": snippet.get("section_type", "unknown"),
+                        "score": round(float(snippet.get("field_rank_score", 0.0)), 4),
+                        "text": normalize_space(str(snippet.get("text", "")))[:360],
+                    }
+                )
+            selector_context[field_name] = {"family": payload.get("family", ""), "snippets": rows}
+        return (
+            "You are selecting evidence snippets for downstream field extraction.\n"
+            f"Pass: {pass_name}\n"
+            f"Filename: {filename}\n"
+            f"Brand: {brand}\n"
+            f"Indication: {indication}\n\n"
+            "Rules:\n"
+            "1) For each target field, choose up to 3 snippet_ids that most directly answer that field.\n"
+            "2) Prefer policy criteria text; avoid references, study background, and noisy table boilerplate.\n"
+            "3) If no snippet is useful for a field, return an empty list for that field.\n"
+            "4) Return JSON only with key 'selections'.\n\n"
+            "Required JSON format:\n"
+            "{\"selections\":[{\"field\":\"Age\",\"snippet_ids\":[\"id1\",\"id2\"],\"reason\":\"optional\"}]}\n\n"
+            f"Target Fields:\n{json.dumps(target_fields, ensure_ascii=True)}\n\n"
+            f"Field Packet Candidates JSON:\n{json.dumps(selector_context, ensure_ascii=True)}"
+        )
+
+    @staticmethod
     def _build_prompt(
         filename: str,
         brand: str,
@@ -1201,7 +1702,8 @@ class ExtractionEngine:
             "3) Extract only the target fields for this pass.\n"
             "4) If evidence is absent or ambiguous, return \"not_found\" for that field.\n"
             "5) For boolean-like fields use Yes or No; for count fields return integer.\n"
-            "6) Do not use references/background text unless it directly states criteria.\n\n"
+            "6) Never infer a field from a different field's snippet packet.\n"
+            "7) Do not use references/background text unless it directly states criteria.\n\n"
             f"Target Fields:\n{json.dumps(target_fields, ensure_ascii=True)}\n\n"
             f"Evidence Context JSON:\n{json.dumps(llm_context, ensure_ascii=True)}"
         )
