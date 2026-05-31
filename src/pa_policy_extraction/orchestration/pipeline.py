@@ -117,6 +117,7 @@ class PipelineRunner:
                 edges=edges,
                 retrieval_cfg=self.config.retrieval,
                 enable_dense=self.config.runtime.enable_dense_retrieval,
+                dense_model=self.config.models.dense_model,
             )
             graph_builder.write_document_graph(doc.filename, nodes, edges, self.intermediate_dir)
             append_jsonl(

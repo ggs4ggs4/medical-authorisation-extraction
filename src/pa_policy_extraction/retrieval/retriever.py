@@ -3,12 +3,11 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
 
 from pa_policy_extraction.config import RetrievalConfig
 from pa_policy_extraction.models import ChunkRecord, EntityMention, GraphEdge, GraphNode, RetrievalCandidate, SectionRecord
@@ -16,6 +15,13 @@ from pa_policy_extraction.utils.logging import get_logger
 from pa_policy_extraction.utils.text import normalize_key, normalize_space, short_hash
 
 LOGGER = get_logger(__name__)
+
+BM25_K1 = 1.5
+BM25_B = 0.75
+NEURAL_DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+NEURAL_MAX_CHUNK_CHARS = 1800
+NEURAL_BATCH_SIZE = 64
+NEURAL_MAX_CHUNKS_PER_DOC = 3200
 
 
 PARAMETER_QUERIES = {
@@ -84,6 +90,7 @@ class DocumentRetrievalIndex:
         edges: list[GraphEdge],
         retrieval_cfg: RetrievalConfig,
         enable_dense: bool = True,
+        dense_model: str = NEURAL_DEFAULT_MODEL,
     ) -> None:
         self.filename = filename
         self.chunks = chunks
@@ -93,6 +100,7 @@ class DocumentRetrievalIndex:
         self.edges = edges
         self.cfg = retrieval_cfg
         self.enable_dense = enable_dense
+        self.dense_model = dense_model or NEURAL_DEFAULT_MODEL
 
         self.chunk_by_id = {c.chunk_id: c for c in chunks}
         self.section_by_id = {s.section_id: s for s in sections}
@@ -105,11 +113,178 @@ class DocumentRetrievalIndex:
 
         self.chunk_ids = list(self.chunk_by_id.keys())
         self.chunk_texts = [self.chunk_by_id[cid].text for cid in self.chunk_ids]
-        self.vectorizer: TfidfVectorizer | None = None
-        self.chunk_matrix = None
-        if self.enable_dense and self.chunk_texts:
-            self.vectorizer = TfidfVectorizer(min_df=1, ngram_range=(1, 2), stop_words="english")
-            self.chunk_matrix = self.vectorizer.fit_transform(self.chunk_texts)
+        self.chunk_tokens = [_tokenize_for_bm25(text) for text in self.chunk_texts]
+        self.doc_term_freqs: list[Counter[str]] = [Counter(tokens) for tokens in self.chunk_tokens]
+        self.doc_lengths = np.asarray([sum(freq.values()) for freq in self.doc_term_freqs], dtype=np.float32)
+        self.avg_doc_len = float(np.mean(self.doc_lengths)) if len(self.doc_lengths) else 0.0
+        self.doc_freqs = self._build_doc_freqs(self.chunk_tokens)
+        self.bm25_idf = self._build_bm25_idf(self.doc_freqs, doc_count=max(1, len(self.chunk_ids)))
+
+        self.neural_embeddings: np.ndarray | None = None
+        self.neural_enabled = False
+        self.neural_disabled_reason = ""
+        if self.enable_dense and self.chunk_texts and self.dense_model.lower() not in {"", "none", "bm25"}:
+            self.neural_embeddings = self._build_neural_embeddings(self.chunk_texts)
+            self.neural_enabled = self.neural_embeddings is not None
+            if not self.neural_enabled and not self.neural_disabled_reason:
+                self.neural_disabled_reason = "embedding_unavailable"
+
+    @staticmethod
+    def _build_doc_freqs(tokenized_docs: list[list[str]]) -> dict[str, int]:
+        out: dict[str, int] = defaultdict(int)
+        for tokens in tokenized_docs:
+            seen = set(tokens)
+            for token in seen:
+                out[token] += 1
+        return dict(out)
+
+    @staticmethod
+    def _build_bm25_idf(doc_freqs: dict[str, int], doc_count: int) -> dict[str, float]:
+        out: dict[str, float] = {}
+        n_docs = max(1, doc_count)
+        for term, df in doc_freqs.items():
+            numer = n_docs - df + 0.5
+            denom = df + 0.5
+            out[term] = math.log1p(max(0.0, numer / max(denom, 1e-6)))
+        return out
+
+    def _bm25_scores(
+        self,
+        *,
+        query_tokens: list[str],
+        section_type_filters: set[str],
+        entity_filters: set[str],
+        top_k: int,
+    ) -> tuple[dict[str, float], dict[str, list[str]]]:
+        if not query_tokens:
+            return {}, {}
+        query_tf = Counter(query_tokens)
+        scores: dict[str, float] = {}
+        hits: dict[str, list[str]] = {}
+        n_chunks = len(self.chunk_ids)
+        if n_chunks == 0:
+            return scores, hits
+
+        for idx, cid in enumerate(self.chunk_ids):
+            chunk = self.chunk_by_id[cid]
+            if section_type_filters and chunk.section_type not in section_type_filters:
+                continue
+            if entity_filters:
+                mention_types = {m.entity_type for m in self.chunk_mentions.get(cid, [])}
+                if not (mention_types & entity_filters):
+                    continue
+
+            tf = self.doc_term_freqs[idx]
+            if not tf:
+                continue
+            doc_len = float(self.doc_lengths[idx]) if idx < len(self.doc_lengths) else 0.0
+            length_norm = 1.0 - BM25_B + BM25_B * (doc_len / max(self.avg_doc_len, 1.0))
+            total = 0.0
+            matched_terms: list[str] = []
+
+            for term, qf in query_tf.items():
+                f = float(tf.get(term, 0))
+                if f <= 0:
+                    continue
+                idf = float(self.bm25_idf.get(term, 0.0))
+                denom = f + BM25_K1 * length_norm
+                term_score = idf * ((f * (BM25_K1 + 1.0)) / max(denom, 1e-6)) * (1.0 + math.log1p(qf))
+                total += term_score
+                matched_terms.append(term)
+
+            if total > 0:
+                scores[cid] = total
+                hits[cid] = matched_terms
+
+        if not scores:
+            return {}, {}
+        ranked_ids = sorted(scores, key=scores.get, reverse=True)[: max(1, top_k)]
+        top_scores = {cid: scores[cid] for cid in ranked_ids}
+        top_hits = {cid: hits.get(cid, []) for cid in ranked_ids}
+        max_score = max(top_scores.values()) if top_scores else 0.0
+        if max_score > 0:
+            for cid in list(top_scores.keys()):
+                top_scores[cid] = float(top_scores[cid] / max_score)
+        return top_scores, top_hits
+
+    def _build_neural_embeddings(self, chunk_texts: list[str]) -> np.ndarray | None:
+        if len(chunk_texts) > NEURAL_MAX_CHUNKS_PER_DOC:
+            self.neural_disabled_reason = f"chunk_count_exceeds_limit_{NEURAL_MAX_CHUNKS_PER_DOC}"
+            LOGGER.warning(
+                "Neural retrieval disabled for file=%s | chunks=%s exceeds limit=%s",
+                self.filename,
+                len(chunk_texts),
+                NEURAL_MAX_CHUNKS_PER_DOC,
+            )
+            return None
+        texts = [normalize_space(text)[:NEURAL_MAX_CHUNK_CHARS] for text in chunk_texts]
+        embedder = _get_sentence_embedder(self.dense_model)
+        if embedder is None:
+            self.neural_disabled_reason = "sentence_transformer_unavailable"
+            return None
+        try:
+            embs = embedder.encode(
+                texts,
+                batch_size=NEURAL_BATCH_SIZE,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            matrix = np.asarray(embs, dtype=np.float16)
+            if matrix.ndim != 2 or matrix.shape[0] != len(chunk_texts):
+                self.neural_disabled_reason = "invalid_embedding_shape"
+                return None
+            return matrix
+        except Exception as exc:  # noqa: BLE001
+            self.neural_disabled_reason = f"embedding_error:{exc.__class__.__name__}"
+            LOGGER.warning(
+                "Neural embedding failed for file=%s | model=%s | error=%s",
+                self.filename,
+                self.dense_model,
+                exc,
+            )
+            return None
+
+    def _neural_scores(self, query_text: str, top_k: int) -> dict[str, float]:
+        if self.neural_embeddings is None or not len(self.chunk_ids):
+            return {}
+        embedder = _get_sentence_embedder(self.dense_model)
+        if embedder is None:
+            return {}
+        try:
+            q = normalize_space(query_text)[:NEURAL_MAX_CHUNK_CHARS]
+            qv = embedder.encode(
+                [q],
+                batch_size=1,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
+            qvec = np.asarray(qv, dtype=np.float32).reshape(-1)
+            doc_matrix = self.neural_embeddings.astype(np.float32, copy=False)
+            sims = np.dot(doc_matrix, qvec)
+            if sims.size == 0:
+                return {}
+            max_take = max(1, min(max(top_k, self.cfg.top_k_dense), sims.shape[0]))
+            idxs = np.argpartition(sims, -max_take)[-max_take:]
+            idxs = idxs[np.argsort(sims[idxs])[::-1]]
+            top_raw: dict[str, float] = {}
+            for idx in idxs:
+                score = float(sims[idx])
+                if score <= 0:
+                    continue
+                cid = self.chunk_ids[int(idx)]
+                top_raw[cid] = score
+            if not top_raw:
+                return {}
+            max_score = max(top_raw.values())
+            if max_score > 0:
+                for cid in list(top_raw.keys()):
+                    top_raw[cid] = float(top_raw[cid] / max_score)
+            return top_raw
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Neural query embedding failed for file=%s | error=%s", self.filename, exc)
+            return {}
 
     def graph_traverse(
         self,
@@ -175,52 +350,32 @@ class DocumentRetrievalIndex:
         section_type_filters = section_type_filters or set()
         param_hint = PARAMETER_QUERIES.get(parameter_family, "")
         full_query = normalize_space(f"{brand} {query_text} {param_hint}")
-        query_terms = {t for t in normalize_key(full_query).split() if len(t) > 2}
+        query_terms = [t for t in _tokenize_for_bm25(full_query) if len(t) > 2]
 
-        keyword_scores: dict[str, float] = {}
-        keyword_hits: dict[str, list[str]] = defaultdict(list)
-        for chunk in self.chunks:
-            text_norm = normalize_key(chunk.text)
-            hits = [term for term in query_terms if term in text_norm]
-            if not hits:
-                continue
-            if section_type_filters and chunk.section_type not in section_type_filters:
-                continue
-            if entity_filters:
-                mention_types = {m.entity_type for m in self.chunk_mentions.get(chunk.chunk_id, [])}
-                if not (mention_types & entity_filters):
-                    continue
-            keyword_scores[chunk.chunk_id] = len(hits) / max(len(query_terms), 1)
-            keyword_hits[chunk.chunk_id] = hits
-
-        dense_scores: dict[str, float] = {}
-        if self.vectorizer is not None and self.chunk_matrix is not None:
-            qv = self.vectorizer.transform([full_query])
-            sim = self.chunk_matrix @ qv.T
-            sim = np.asarray(sim.todense()).ravel()
-            top_idx = np.argsort(sim)[::-1][: max(top_k, self.cfg.top_k_dense)]
-            for idx in top_idx:
-                if sim[idx] <= 0:
-                    continue
-                cid = self.chunk_ids[idx]
-                dense_scores[cid] = float(sim[idx])
+        bm25_scores, keyword_hits = self._bm25_scores(
+            query_tokens=query_terms,
+            section_type_filters=section_type_filters,
+            entity_filters=entity_filters,
+            top_k=max(top_k, self.cfg.top_k_keyword),
+        )
+        neural_scores = self._neural_scores(full_query, top_k=max(top_k, self.cfg.top_k_dense))
 
         candidates: dict[str, RetrievalCandidate] = {}
-        all_ids = set(keyword_scores) | set(dense_scores)
+        all_ids = set(bm25_scores) | set(neural_scores)
         for cid in all_ids:
             chunk = self.chunk_by_id[cid]
-            ks = keyword_scores.get(cid, 0.0)
-            ds = dense_scores.get(cid, 0.0)
+            bm25 = bm25_scores.get(cid, 0.0)
+            neural = neural_scores.get(cid, 0.0)
             mention_types = {m.entity_type for m in self.chunk_mentions.get(cid, [])}
             entity_boost = 0.12 if (entity_filters and mention_types & entity_filters) else 0.0
             scope_boost = _scope_to_boost(chunk.scope_hint)
             section_penalty = -0.15 if chunk.section_type in {"background", "references"} else 0.0
-            final = (0.48 * ks) + (0.40 * ds) + entity_boost + scope_boost + section_penalty
+            final = (0.46 * bm25) + (0.44 * neural) + entity_boost + scope_boost + section_penalty
             routes = []
-            if ks > 0:
-                routes.append("keyword")
-            if ds > 0:
-                routes.append("dense")
+            if bm25 > 0:
+                routes.append("bm25")
+            if neural > 0:
+                routes.append("neural")
             if entity_boost > 0:
                 routes.append("entity")
             candidates[cid] = RetrievalCandidate(
@@ -234,9 +389,9 @@ class DocumentRetrievalIndex:
                 scope_hint=chunk.scope_hint,
                 entities=sorted(mention_types),
                 retrieval_routes=routes,
-                route_scores={"keyword": ks, "dense": ds, "entity_boost": entity_boost},
+                route_scores={"bm25": bm25, "neural": neural, "entity_boost": entity_boost},
                 graph_paths=[],
-                dense_score=ds,
+                dense_score=neural,
                 keyword_hits=keyword_hits.get(cid, []),
                 entity_hits=sorted(mention_types & (entity_filters or set())),
                 final_score=round(final, 6),
@@ -713,3 +868,56 @@ def _quick_similarity(a: str, b: str) -> float:
     if union == 0:
         return 0.0
     return inter / union
+
+
+_EMBEDDER_CACHE: dict[str, Any] = {}
+_EMBEDDER_FAILURES: set[str] = set()
+
+
+def _normalize_dense_model_name(model_name: str) -> str:
+    raw = normalize_space(model_name)
+    if not raw:
+        return NEURAL_DEFAULT_MODEL
+    lookup = normalize_key(raw)
+    aliases = {
+        "minilm": NEURAL_DEFAULT_MODEL,
+        "all-minilm-l6-v2": NEURAL_DEFAULT_MODEL,
+        "all_minilm_l6_v2": NEURAL_DEFAULT_MODEL,
+        "sentence-transformers-all-minilm-l6-v2": NEURAL_DEFAULT_MODEL,
+    }
+    return aliases.get(lookup, raw)
+
+
+def _get_sentence_embedder(model_name: str) -> Any | None:
+    normalized_name = _normalize_dense_model_name(model_name)
+    if normalized_name in _EMBEDDER_CACHE:
+        return _EMBEDDER_CACHE[normalized_name]
+    if normalized_name in _EMBEDDER_FAILURES:
+        return None
+    try:
+        from sentence_transformers import SentenceTransformer
+    except Exception as exc:  # noqa: BLE001
+        _EMBEDDER_FAILURES.add(normalized_name)
+        LOGGER.warning("sentence-transformers unavailable for neural retrieval: %s", exc)
+        return None
+    try:
+        model = SentenceTransformer(normalized_name, device="cpu")
+        if hasattr(model, "max_seq_length"):
+            try:
+                model.max_seq_length = min(int(model.max_seq_length), 256)
+            except Exception:  # noqa: BLE001
+                pass
+        _EMBEDDER_CACHE[normalized_name] = model
+        return model
+    except Exception as exc:  # noqa: BLE001
+        _EMBEDDER_FAILURES.add(normalized_name)
+        LOGGER.warning("Failed to load neural dense model=%s | error=%s", normalized_name, exc)
+        return None
+
+
+def _tokenize_for_bm25(text: str) -> list[str]:
+    norm = normalize_key(text)
+    if not norm:
+        return []
+    tokens = re.findall(r"[a-z0-9]+", norm)
+    return [tok for tok in tokens if len(tok) > 1]
