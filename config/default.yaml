@@ -11,9 +11,9 @@ runtime:
   enable_dense_retrieval: true
 
 models:
-  primary_extractor: "gemini-2.5-flash-lite"
+  primary_extractor: "gemini-2.5-flash"
   adjudicator: "gemini-2.5-flash"
-  dense_model: "tfidf"
+  dense_model: "sentence-transformers/all-MiniLM-L6-v2"
 
 retrieval:
   top_k_graph: 20
@@ -40,4 +40,3 @@ scoring:
   penalty_initial_eq_6: 4
   penalty_reauth_lt_6: 6
   penalty_reauth_eq_6: 3
-

@@ -22,6 +22,8 @@ def main() -> None:
 
     all_cmd = sub.add_parser("run-all", help="Run all rows end-to-end")
     all_cmd.add_argument("--limit-rows", type=int, default=None, help="Optional row limit for debugging")
+    all_cmd.add_argument("--start-row", type=int, default=None, help="Start row index (0-based, inclusive)")
+    all_cmd.add_argument("--end-row", type=int, default=None, help="End row index (0-based, inclusive)")
 
     args = parser.parse_args()
     cfg = PipelineConfig.from_yaml(args.config)
@@ -30,7 +32,12 @@ def main() -> None:
     if args.command == "run-one":
         summary = runner.run(mode="one", row_index=args.row_index)
     elif args.command == "run-all":
-        summary = runner.run(mode="all", limit_rows=args.limit_rows)
+        summary = runner.run(
+            mode="all",
+            limit_rows=args.limit_rows,
+            start_row=args.start_row,
+            end_row=args.end_row,
+        )
     else:
         raise ValueError(f"Unknown command: {args.command}")
 
@@ -40,4 +47,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
