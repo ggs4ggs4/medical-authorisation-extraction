@@ -4,7 +4,6 @@ import copy
 import difflib
 import json
 import re
-import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -18,8 +17,9 @@ from pa_policy_extraction.retrieval.retriever import (
     PARAMETER_SECTION_FILTERS,
     DocumentRetrievalIndex,
 )
+from pa_policy_extraction.utils.llm_json_client import call_llm_json
 from pa_policy_extraction.utils.logging import get_logger
-from pa_policy_extraction.utils.secrets import resolve_google_api_key
+from pa_policy_extraction.utils.secrets import resolve_llm_api_key, validate_llm_model_selection
 from pa_policy_extraction.utils.text import normalize_key, normalize_space, short_hash
 from pa_policy_extraction.validation.repair import propose_repair_actions
 from pa_policy_extraction.validation.validators import DeterministicValidator
@@ -58,7 +58,7 @@ TOOL_NAMES = {
 
 STATUS_RANK = {"fail": 0, "warn": 1, "pass": 2}
 CRITIC_BATCH_SIZE = 4
-CRITIC_TOOL_CALL_MAX_WORKERS = 6
+DEFAULT_CRITIC_TOOL_CALL_MAX_WORKERS = 3
 FAMILY_BATCH_ORDER = [
     "age",
     "step",
@@ -174,9 +174,51 @@ class CriticRunOutcome:
 
 
 class LLMCriticAgent:
-    def __init__(self, model_name: str = "gemini-2.5-flash", max_tool_calls: int = 12) -> None:
+    def __init__(
+        self,
+        model_name: str = "llama-3.3-70b-versatile",
+        model_provider_override: str = "",
+        max_tool_calls: int = 12,
+        tool_call_max_workers: int = DEFAULT_CRITIC_TOOL_CALL_MAX_WORKERS,
+        llm_call_delay_seconds: float = 0.0,
+        field_rules: dict[str, str] | None = None,
+    ) -> None:
         self.model_name = model_name
+        self.model_provider_override = str(model_provider_override or "").strip()
         self.max_tool_calls = max(1, max_tool_calls)
+        self.tool_call_max_workers = max(1, int(tool_call_max_workers))
+        self.llm_call_delay_seconds = max(0.0, float(llm_call_delay_seconds))
+        self.field_rules = self._canonicalize_field_rules(field_rules or {})
+
+    @staticmethod
+    def _canonicalize_field_rules(field_rules: dict[str, str]) -> dict[str, str]:
+        canonical: dict[str, str] = {}
+        by_norm = {normalize_key(field): field for field in TARGET_FIELDS}
+        for raw_name, raw_rule in field_rules.items():
+            norm_name = normalize_key(str(raw_name))
+            field_name = by_norm.get(norm_name)
+            if field_name is None:
+                close = difflib.get_close_matches(norm_name, list(by_norm.keys()), n=1, cutoff=0.8)
+                if close:
+                    field_name = by_norm[close[0]]
+            if field_name is None:
+                continue
+            rule = normalize_space(str(raw_rule))
+            if not rule:
+                continue
+            existing = canonical.get(field_name, "")
+            canonical[field_name] = rule if len(rule) >= len(existing) else existing
+        return canonical
+
+    def set_field_rules(self, field_rules: dict[str, str]) -> None:
+        self.field_rules = self._canonicalize_field_rules(field_rules)
+
+    def _rule_for_field(self, field_name: str) -> str:
+        workbook_rule = self.field_rules.get(field_name, "")
+        base_rule = self._field_rewrite_rule(field_name)
+        if workbook_rule:
+            return f"{base_rule} Workbook rule: {workbook_rule}"
+        return base_rule
 
     def run(
         self,
@@ -199,13 +241,21 @@ class LLMCriticAgent:
             repair=repair,
             open_questions=open_questions,
         )
-        api_key, api_key_source = resolve_google_api_key()
+        model_ok, model_error = validate_llm_model_selection(
+            self.model_name,
+            provider_override=self.model_provider_override,
+        )
+        api_key, api_key_source = resolve_llm_api_key(
+            self.model_name,
+            provider_override=self.model_provider_override,
+        )
         fact_row_snapshot = self._build_fact_row_snapshot(extraction=extraction, validation=validation)
         line_log: list[str] = []
         report: dict[str, Any] = {
             "filename": target.filename,
             "brand": target.brand,
             "model_name": self.model_name,
+            "model_provider_override": self.model_provider_override,
             "api_key_source": api_key_source,
             "trigger_reasons": trigger_reasons,
             "open_questions": open_questions,
@@ -234,9 +284,22 @@ class LLMCriticAgent:
                 used_candidate=False,
                 report=report,
             )
+        if not model_ok:
+            report["skip_reason"] = "invalid_llm_model_selection"
+            line_log.append(f"skip: invalid_llm_model_selection:{model_error}")
+            report["model_error"] = model_error
+            return CriticRunOutcome(
+                extraction=extraction,
+                validation=validation,
+                repair=repair,
+                packets=packets,
+                evidence_maps=evidence_maps,
+                used_candidate=False,
+                report=report,
+            )
         if not api_key:
-            report["skip_reason"] = "missing_google_api_key"
-            line_log.append("skip: missing_google_api_key")
+            report["skip_reason"] = "missing_llm_api_key"
+            line_log.append("skip: missing_llm_api_key")
             return CriticRunOutcome(
                 extraction=extraction,
                 validation=validation,
@@ -335,7 +398,7 @@ class LLMCriticAgent:
                 continue
 
             scheduled_tool_calls = tool_calls[: self.max_tool_calls]
-            tool_workers = max(1, min(CRITIC_TOOL_CALL_MAX_WORKERS, len(scheduled_tool_calls)))
+            tool_workers = max(1, min(self.tool_call_max_workers, len(scheduled_tool_calls)))
             batch_report["tool_parallel_workers"] = tool_workers
             line_log.append(
                 "tool_parallel_plan: "
@@ -547,7 +610,7 @@ class LLMCriticAgent:
         repair: dict[str, Any],
         open_questions: list[dict[str, Any]],
     ) -> list[str]:
-        reasons: list[str] = []
+        reasons: list[str] = ["always_on_critic"]
         if validation.status in {"fail", "warn"}:
             reasons.append(f"validation_{validation.status}")
         if repair.get("status") == "repair_needed":
@@ -569,7 +632,14 @@ class LLMCriticAgent:
             for field in extraction.fields.values()
         ):
             reasons.append("low_confidence_fields_present")
-        return reasons
+        out: list[str] = []
+        seen = set()
+        for reason in reasons:
+            if reason in seen:
+                continue
+            seen.add(reason)
+            out.append(reason)
+        return out
 
     @staticmethod
     def _list_open_questions(
@@ -729,12 +799,6 @@ class LLMCriticAgent:
         packets: dict[str, dict[str, Any]],
         target_fields_hint: list[str],
     ) -> dict[str, Any] | None:
-        try:
-            from google import genai
-            from google.genai import types
-        except Exception:
-            return None
-
         prompt = self._build_planner_prompt(
             target=target,
             extraction=extraction,
@@ -766,24 +830,18 @@ class LLMCriticAgent:
             "required": ["tool_calls", "target_fields"],
         }
         try:
-            client = genai.Client(api_key=api_key)
-            started = time.perf_counter()
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    temperature=0.0,
-                ),
+            call_out = call_llm_json(
+                model_name=self.model_name,
+                api_key=api_key,
+                prompt=prompt,
+                schema=schema,
+                temperature=0.0,
+                min_delay_seconds=self.llm_call_delay_seconds,
+                provider_override=self.model_provider_override,
             )
-            _ = int((time.perf_counter() - started) * 1000)
-            payload: dict[str, Any] | None = None
-            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
-                payload = getattr(response, "parsed")
-            else:
-                text = str(getattr(response, "text", "") or "")
-                payload = self._parse_json_loose(text)
+            if call_out is None:
+                return None
+            payload, _meta = call_out
             if not isinstance(payload, dict):
                 return None
             tool_calls = []
@@ -1243,9 +1301,14 @@ class LLMCriticAgent:
                     resolved_args["parameter_family"] = family
                     resolved_args["max_depth"] = max_depth
                     resolved_args["top_k"] = top_k
-                    brand_nodes = index._find_brand_nodes(brand_aliases)  # noqa: SLF001
+                    start_nodes = index.get_graph_start_nodes(
+                        brand_aliases=brand_aliases,
+                        parameter_family=family,
+                        max_nodes=18,
+                    )
+                    resolved_args["start_nodes_count"] = len(start_nodes)
                     graph_hits: list[dict[str, Any]] = []
-                    for node_id in brand_nodes[:6]:
+                    for node_id in start_nodes[:10]:
                         graph_hits.extend(
                             index.graph_traverse(
                                 start_node=node_id,
@@ -1257,6 +1320,10 @@ class LLMCriticAgent:
                         )
                     graph_hits = sorted(graph_hits, key=lambda x: x.get("score", 0.0), reverse=True)[: top_k * 2]
                     candidates = index._graph_hits_to_candidates(graph_hits)  # noqa: SLF001
+                    candidates = index._augment_with_parent_child(  # noqa: SLF001
+                        candidates,
+                        parameter_family=family,
+                    )
                     if not candidates:
                         emap = index.build_evidence_map(target.brand, family, brand_aliases)
                         candidates = emap.candidate_spans[:top_k]
@@ -1416,6 +1483,7 @@ class LLMCriticAgent:
                 target=target,
                 field_name=field_name,
                 old_value=base_field.value,
+                base_field=base_field,
                 selected_snippets=selected_snippets,
             )
             normalized_value, valid = self._normalize_rewritten_value(
@@ -1514,11 +1582,6 @@ class LLMCriticAgent:
         fallback = allowed_ids[:2]
         if not allowed_ids:
             return [], {"mode": "fallback", "reason": "no_allowed_ids"}
-        try:
-            from google import genai
-            from google.genai import types
-        except Exception:
-            return fallback, {"mode": "fallback", "reason": "genai_unavailable"}
 
         snippet_rows = []
         for snippet in snippets[:12]:
@@ -1530,12 +1593,14 @@ class LLMCriticAgent:
                     "text": normalize_space(str(snippet.get("text", "")))[:420],
                 }
             )
+        field_rule = self._rule_for_field(field_name)
         prompt = (
             "You are selecting evidence snippets for a single field.\n"
             "Return only snippet ids that are directly useful for this field.\n"
             "No ranking, no explanations outside JSON.\n\n"
             f"Row: filename={target.filename}, brand={target.brand}\n"
             f"Field: {field_name}\n"
+            f"Field rule: {field_rule}\n"
             f"Current value (may be wrong): {json.dumps(old_value, ensure_ascii=True)}\n"
             f"Candidate snippets: {json.dumps(snippet_rows, ensure_ascii=True)}\n\n"
             "Return JSON: {\"selected_ids\": [\"id1\", \"id2\", ...]}"
@@ -1548,26 +1613,20 @@ class LLMCriticAgent:
             "required": ["selected_ids"],
         }
         try:
-            client = genai.Client(api_key=api_key)
-            started = time.perf_counter()
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    temperature=0.0,
-                ),
+            call_out = call_llm_json(
+                model_name=self.model_name,
+                api_key=api_key,
+                prompt=prompt,
+                schema=schema,
+                temperature=0.0,
+                min_delay_seconds=self.llm_call_delay_seconds,
+                provider_override=self.model_provider_override,
             )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            payload: dict[str, Any] | None = None
-            parse_mode = "none"
-            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
-                payload = getattr(response, "parsed")
-                parse_mode = "parsed_attr"
-            else:
-                payload = self._parse_json_loose(str(getattr(response, "text", "") or ""))
-                parse_mode = "text_json"
+            if call_out is None:
+                return fallback, {"mode": "fallback", "reason": "selection_unparsed"}
+            payload, meta = call_out
+            latency_ms = int(meta.get("latency_ms") or 0)
+            parse_mode = str(meta.get("parse_mode") or "")
             if not isinstance(payload, dict):
                 return fallback, {"mode": "fallback", "reason": "selection_unparsed", "latency_ms": latency_ms}
             raw_ids = payload.get("selected_ids", [])
@@ -1593,7 +1652,8 @@ class LLMCriticAgent:
                 "reason": reason,
                 "latency_ms": latency_ms,
                 "parse_mode": parse_mode,
-                "candidate_count": len(getattr(response, "candidates", []) or []),
+                "candidate_count": int(meta.get("candidate_count") or 0),
+                "provider": str(meta.get("provider") or ""),
             }
         except Exception as exc:  # noqa: BLE001
             return fallback, {"mode": "fallback", "reason": f"selection_exception:{exc.__class__.__name__}"}
@@ -1605,15 +1665,11 @@ class LLMCriticAgent:
         target: SubmissionRow,
         field_name: str,
         old_value: Any,
+        base_field: FieldValue,
         selected_snippets: list[dict[str, Any]],
     ) -> tuple[Any, dict[str, Any]]:
         if not selected_snippets:
             return "not_found", {"mode": "fallback", "reason": "no_selected_snippets"}
-        try:
-            from google import genai
-            from google.genai import types
-        except Exception:
-            return "not_found", {"mode": "fallback", "reason": "genai_unavailable"}
 
         snippet_rows = []
         for snippet in selected_snippets[:6]:
@@ -1625,15 +1681,22 @@ class LLMCriticAgent:
                     "text": normalize_space(str(snippet.get("text", "")))[:760],
                 }
             )
-        rule = self._field_rewrite_rule(field_name)
+        rule = self._rule_for_field(field_name)
+        current_evidence = {
+            "pages": list(base_field.evidence_pages)[:6],
+            "quotes": [normalize_space(str(q))[:220] for q in list(base_field.evidence_quotes)[:2]],
+        }
         prompt = (
             "You rewrite exactly one field from selected evidence.\n"
-            "The current value may be correct or incorrect. Replace only if evidence supports it.\n"
+            "The current value may be correct or incorrect. Compare current value against evidence first.\n"
+            "If selected evidence supports the current value and does not clearly contradict it, KEEP it unchanged.\n"
+            "Only replace when selected evidence clearly supports a different value.\n"
             "If evidence is insufficient, return not_found.\n\n"
             f"Row: filename={target.filename}, brand={target.brand}\n"
             f"Field: {field_name}\n"
             f"Rule: {rule}\n"
             f"Current value (may be wrong): {json.dumps(old_value, ensure_ascii=True)}\n"
+            f"Current value evidence snapshot: {json.dumps(current_evidence, ensure_ascii=True)}\n"
             f"Selected snippets: {json.dumps(snippet_rows, ensure_ascii=True)}\n\n"
             "Return JSON only: {\"value\": \"...\"}"
         )
@@ -1643,33 +1706,28 @@ class LLMCriticAgent:
             "required": ["value"],
         }
         try:
-            client = genai.Client(api_key=api_key)
-            started = time.perf_counter()
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    temperature=0.0,
-                ),
+            call_out = call_llm_json(
+                model_name=self.model_name,
+                api_key=api_key,
+                prompt=prompt,
+                schema=schema,
+                temperature=0.0,
+                min_delay_seconds=self.llm_call_delay_seconds,
+                provider_override=self.model_provider_override,
             )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            payload: dict[str, Any] | None = None
-            parse_mode = "none"
-            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
-                payload = getattr(response, "parsed")
-                parse_mode = "parsed_attr"
-            else:
-                payload = self._parse_json_loose(str(getattr(response, "text", "") or ""))
-                parse_mode = "text_json"
+            if call_out is None:
+                return "not_found", {"mode": "fallback", "reason": "rewrite_unparsed"}
+            payload, meta = call_out
+            latency_ms = int(meta.get("latency_ms") or 0)
+            parse_mode = str(meta.get("parse_mode") or "")
             if not isinstance(payload, dict):
                 return "not_found", {"mode": "fallback", "reason": "rewrite_unparsed", "latency_ms": latency_ms}
             return payload.get("value", "not_found"), {
                 "mode": "llm",
                 "latency_ms": latency_ms,
                 "parse_mode": parse_mode,
-                "candidate_count": len(getattr(response, "candidates", []) or []),
+                "candidate_count": int(meta.get("candidate_count") or 0),
+                "provider": str(meta.get("provider") or ""),
             }
         except Exception as exc:  # noqa: BLE001
             return "not_found", {"mode": "fallback", "reason": f"rewrite_exception:{exc.__class__.__name__}"}
@@ -1680,6 +1738,8 @@ class LLMCriticAgent:
         if norm in MISSING_VALUES:
             return "not_found", True
         if field_name in YES_NO_FIELDS:
+            if norm in {"na", "n/a", "notapplicable", "not applicable"}:
+                return "not_found", True
             if norm in {"yes", "y", "true", "required"}:
                 return "Yes", True
             if norm in {"no", "n", "false", "notrequired", "not_required"}:
@@ -1690,6 +1750,8 @@ class LLMCriticAgent:
                 return "No", True
             return "not_found", False
         if field_name in INT_FIELDS:
+            if norm in {"na", "n/a", "not_found", "none"}:
+                return "not_found", True
             match = re.search(r"\d{1,2}", text)
             if not match:
                 return "not_found", False
@@ -1767,7 +1829,7 @@ class LLMCriticAgent:
         if field_name in MONTH_FIELDS:
             return "Output an integer month count only. Use not_found if unclear."
         if field_name == "Age":
-            return "Output in format >=N (for example >=18). Use not_found if unclear."
+            return "Output in format >=N (for example >=18). Use not_found if policy does not state a numeric age."
         if field_name == "Specialist Types":
             return "Output specialist types as semicolon-separated text. Keep concise."
         if field_name == "Quantity Limits":
@@ -1781,47 +1843,10 @@ class LLMCriticAgent:
         open_questions: list[dict[str, Any]],
         repair: dict[str, Any],
     ) -> list[str]:
-        out: list[str] = []
-        for field_name in TARGET_FIELDS:
-            field_value = extraction.fields.get(field_name)
-            if field_value is None:
-                out.append(field_name)
-                continue
-            if self._is_semantic_missing_value(field_value.value):
-                out.append(field_name)
-                continue
-            if str(field_value.confidence).lower() == "low":
-                out.append(field_name)
-
-        for question in open_questions:
-            field_name = str(question.get("field_name", ""))
-            if field_name in TARGET_FIELDS and field_name not in out:
-                out.append(field_name)
-                continue
-            family = self._resolve_family(question.get("family", ""))
-            if family:
-                for family_field in self._fields_for_family(family):
-                    if family_field not in out:
-                        out.append(family_field)
-
-        for action in repair.get("actions", []):
-            target = str(action.get("target", ""))
-            if target in TARGET_FIELDS and target not in out:
-                out.append(target)
-                continue
-            family = self._resolve_family(target)
-            if family:
-                for family_field in self._fields_for_family(family):
-                    if family_field not in out:
-                        out.append(family_field)
-
-        if not out:
-            llm_trace = extraction.raw_output.get("llm_trace", {}) if isinstance(extraction.raw_output, dict) else {}
-            if isinstance(llm_trace, dict):
-                fallback_reason = str(llm_trace.get("fallback_reason", "")).strip()
-                if fallback_reason and fallback_reason != "llm_disabled":
-                    out = list(TARGET_FIELDS)
-        return out
+        _ = extraction
+        _ = open_questions
+        _ = repair
+        return list(TARGET_FIELDS)
 
     @staticmethod
     def _batch_fields(fields: list[str], batch_size: int = CRITIC_BATCH_SIZE) -> list[list[str]]:
@@ -2008,19 +2033,14 @@ class LLMCriticAgent:
         elif candidate_issues > base_issues:
             accepted = False
             reason = "candidate_increases_field_issue_count"
-        elif field_name == "Age":
-            if not candidate_missing and candidate_text != base_text and candidate_ev >= max(1, base_ev):
+        elif (not candidate_missing) and (not base_missing) and candidate_text != base_text:
+            if candidate_issues < base_issues:
                 accepted = True
-                reason = "age_replace_with_supported_candidate"
+                reason = "candidate_reduces_field_issue_count"
                 action = "replace"
-        elif candidate_issues < base_issues and not candidate_missing:
-            accepted = True
-            reason = "candidate_reduces_field_issue_count"
-            action = "replace"
-        elif (not candidate_missing) and candidate_ev > base_ev and candidate_text != base_text:
-            accepted = True
-            reason = "candidate_strengthens_evidence_support"
-            action = "replace"
+            else:
+                accepted = False
+                reason = "candidate_change_without_issue_reduction"
         elif (not candidate_missing) and (candidate_text == base_text) and candidate_ev > base_ev:
             accepted = True
             reason = "same_value_with_more_evidence"
@@ -2668,6 +2688,11 @@ class LLMCriticAgent:
             "list_open_questions": {"use_when": "Inspect unresolved questions", "arguments": {}},
         }
         target_families = self._families_from_fields(target_fields)
+        target_field_rules = {
+            field_name: self.field_rules.get(field_name, "")
+            for field_name in target_fields
+            if self.field_rules.get(field_name)
+        }
         return (
             "You are an LLM validator/critic for PA extraction.\n"
             "Decide read-only retrieval tool calls to gather missing/conflicting evidence.\n"
@@ -2683,6 +2708,7 @@ class LLMCriticAgent:
             f"Validation Status: {validation.status}\n"
             f"TARGET_FIELDS_PRIORITY: {json.dumps(target_fields, ensure_ascii=True)}\n"
             f"TARGET_FAMILIES_PRIORITY: {json.dumps(target_families, ensure_ascii=True)}\n"
+            f"Workbook Field Rules: {json.dumps(target_field_rules, ensure_ascii=True)}\n"
             f"Repair Plan: {json.dumps(repair, ensure_ascii=True)}\n"
             f"Current Field Values: {json.dumps(field_values, ensure_ascii=True)}\n"
             f"Open Questions: {json.dumps(open_questions, ensure_ascii=True)}\n"

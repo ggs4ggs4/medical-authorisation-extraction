@@ -28,6 +28,7 @@ class ModelConfig:
     primary_extractor: str
     adjudicator: str
     dense_model: str
+    llama_provider: str
 
 
 @dataclass
@@ -63,6 +64,15 @@ class ScoringConfig:
 
 
 @dataclass
+class ParallelismConfig:
+    row_batch_size: int
+    row_max_workers: int
+    extraction_family_max_workers: int
+    critic_tool_call_max_workers: int
+    llm_call_delay_seconds: float
+
+
+@dataclass
 class PipelineConfig:
     paths: PathsConfig
     runtime: RuntimeConfig
@@ -70,6 +80,7 @@ class PipelineConfig:
     retrieval: RetrievalConfig
     chunking: ChunkingConfig
     scoring: ScoringConfig
+    parallelism: ParallelismConfig
 
     @classmethod
     def from_yaml(cls, config_path: str | Path) -> "PipelineConfig":
@@ -83,6 +94,21 @@ class PipelineConfig:
         retrieval = payload["retrieval"]
         chunking = payload["chunking"]
         scoring = payload["scoring"]
+        parallelism = payload.get("parallelism", {})
+
+        def _positive_int(raw: Any, default: int) -> int:
+            try:
+                value = int(raw)
+            except Exception:  # noqa: BLE001
+                value = default
+            return max(1, value)
+
+        def _non_negative_float(raw: Any, default: float) -> float:
+            try:
+                value = float(raw)
+            except Exception:  # noqa: BLE001
+                value = float(default)
+            return max(0.0, value)
 
         return cls(
             paths=PathsConfig(
@@ -101,6 +127,7 @@ class PipelineConfig:
                 primary_extractor=models["primary_extractor"],
                 adjudicator=models["adjudicator"],
                 dense_model=models["dense_model"],
+                llama_provider=str(models.get("llama_provider", "groq")),
             ),
             retrieval=RetrievalConfig(
                 top_k_graph=int(retrieval["top_k_graph"]),
@@ -128,5 +155,20 @@ class PipelineConfig:
                 penalty_reauth_lt_6=int(scoring["penalty_reauth_lt_6"]),
                 penalty_reauth_eq_6=int(scoring["penalty_reauth_eq_6"]),
             ),
+            parallelism=ParallelismConfig(
+                row_batch_size=_positive_int(parallelism.get("row_batch_size", 2), 2),
+                row_max_workers=_positive_int(parallelism.get("row_max_workers", 2), 2),
+                extraction_family_max_workers=_positive_int(
+                    parallelism.get("extraction_family_max_workers", 3),
+                    3,
+                ),
+                critic_tool_call_max_workers=_positive_int(
+                    parallelism.get("critic_tool_call_max_workers", 3),
+                    3,
+                ),
+                llm_call_delay_seconds=_non_negative_float(
+                    parallelism.get("llm_call_delay_seconds", 0.0),
+                    0.0,
+                ),
+            ),
         )
-

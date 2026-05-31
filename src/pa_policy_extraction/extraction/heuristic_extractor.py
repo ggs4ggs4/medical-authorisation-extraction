@@ -134,15 +134,6 @@ class HeuristicExtractor:
                 scope="brand_specific",
                 confidence="high" if age in {6, 12, 18} else "medium",
             )
-        if "adult" in text.lower():
-            return FieldValue(
-                field_name="Age",
-                value=">=18",
-                evidence_pages=_pages(snippets),
-                evidence_quotes=["adult"],
-                scope="brand_specific",
-                confidence="medium",
-            )
         return _not_found("Age")
 
     def _extract_step_fields(self, brand: str, snippets: list[dict[str, Any]], text: str) -> dict[str, FieldValue]:

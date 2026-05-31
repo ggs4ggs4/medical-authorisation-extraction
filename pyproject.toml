@@ -25,6 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 llm = [
   "google-genai>=1.0.0",
+  "boto3>=1.34.0",
 ]
 
 [project.scripts]

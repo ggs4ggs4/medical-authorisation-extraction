@@ -30,54 +30,74 @@ ENTITY_MISS_PENALTY = -0.012
 BACKGROUND_SECTION_PENALTY = -0.06
 GRAPH_HYBRID_AGREEMENT_BONUS = 0.03
 FUSION_LEAD_EXTRA = 4
+PARENT_CONTEXT_ROUTE_BONUS = 0.045
+CHILD_CONTEXT_ROUTE_BONUS = 0.025
+GRAPH_START_NODE_LIMIT = 18
+GRAPH_START_BRAND_NODE_LIMIT = 6
+GRAPH_ROUTE_MIN_SCORE_FLOOR = 0.18
+GRAPH_BACKGROUND_SECTION_PENALTY = -0.24
+GRAPH_UNKNOWN_SECTION_PENALTY = -0.06
+GRAPH_ENTITY_MATCH_BONUS = 0.08
+GRAPH_ENTITY_MISS_PENALTY = -0.05
+GRAPH_FAMILY_RELEVANCE_WEIGHT = 0.18
+GRAPH_MAX_ADJUST_ABS = 0.16
+GRAPH_MIN_CANDIDATE_SCORE = 0.045
 
 
 PARAMETER_QUERIES = {
-    "age": "age years older adult pediatric plaque psoriasis indication",
-    "step": "step therapy trial failure contraindication intolerance preferred non-preferred biologic generic systemic",
-    "quantity": "quantity limit ql dose days supply vial syringe pen loading maintenance",
-    "specialist": "specialist dermatologist rheumatologist prescribed consultation",
-    "tb": "tb test tuberculosis latent tb screening igra tuberculin",
-    "authorization": "initial authorization approved for length of authorization months",
-    "reauthorization": "reauthorization renewal continuation positive clinical response recertification duration",
+    "age": "criteria for initial approval member years of age or older age eligibility minimum age requirement",
+    "step": "criteria for initial approval member meets one of the following therapeutic failure intolerance contraindication to phototherapy systemic therapy preferred biologic products table 1",
+    "quantity": "quantity limitations diagnosis induction therapy maintenance therapy within first weeks autoinjectors prefilled syringes vials every 4 weeks every 8 weeks",
+    "specialist": "prescriber specialties must be prescribed by or in consultation with dermatologist rheumatologist gastroenterologist hematologist oncologist",
+    "tb": "documented negative tuberculosis tb test latent tb screening tst igra prior to therapy",
+    "authorization": "initial authorization authorization of months approved for initial request duration",
+    "reauthorization": "continuation of therapy reauthorization renewal positive clinical response improvement chart notes duration months",
 }
 
 PARAMETER_QUERY_VARIANTS = {
     "age": [
-        "age eligibility minimum age years of age",
-        "adult patients 18 years or older",
-        "pediatric adolescent child years of age",
+        "criteria for initial approval members years of age or older",
+        "for members 18 years of age or older adult criteria",
+        "for members 6 years of age or older pediatric plaque psoriasis criteria",
+        "minimum age requirement years of age",
     ],
     "step": [
-        "step therapy trial failure intolerance contraindication",
-        "preferred product non-preferred biologic systemic therapy",
+        "member meets one of the following criteria therapeutic failure or intolerance to phototherapy",
+        "therapeutic failure or intolerance to at least one systemic therapy contraindicated to both phototherapy and systemic therapy",
+        "experienced therapeutic failure or intolerance to at least two preferred biologic products table 1",
+        "criteria for initial approval step therapy requirements",
     ],
     "quantity": [
-        "quantity limit ql days supply dose limit",
-        "vial syringe pen loading dose maintenance",
+        "quantity limitations diagnosis induction therapy maintenance therapy",
+        "within the first 16 weeks autoinjectors prefilled syringes",
+        "every 4 weeks every 8 weeks quantity limit",
+        "vials syringes pens autoinjectors days supply",
     ],
     "specialist": [
-        "specialist requirement consultation",
-        "dermatologist rheumatologist gastroenterologist",
+        "prescriber specialties must be prescribed by or in consultation with",
+        "plaque psoriasis dermatologist psoriatic arthritis rheumatologist",
+        "crohns disease ulcerative colitis gastroenterologist hematologist oncologist",
     ],
     "tb": [
-        "tb test tuberculosis latent tb screening",
-        "igra tuberculin testing",
+        "documented negative tuberculosis tb test tst or igra",
+        "tb test required prior to treatment latent tuberculosis screening",
+        "tuberculosis skin test interferon release assay",
     ],
     "authorization": [
-        "initial authorization length of authorization",
-        "approved for months initial request",
+        "initial authorization authorization of months",
+        "approved for 12 months initial request",
     ],
     "reauthorization": [
-        "reauthorization renewal continuation criteria",
-        "positive clinical response recertification duration",
+        "continuation of therapy reauthorization renewal criteria",
+        "positive clinical response improvement chart notes medical record documentation",
+        "reauthorization duration months renewal request",
     ],
 }
 
 PARAMETER_ENTITY_TYPES = {
     "age": {"age_eligibility"},
-    "step": {"step_requirement_signal", "therapy"},
-    "quantity": {"quantity_limit"},
+    "step": {"step_requirement_signal", "therapy", "brand_drug", "generic_drug"},
+    "quantity": {"quantity_limit", "therapy"},
     "specialist": {"specialist_type"},
     "tb": {"tb_test"},
     "authorization": {"authorization_duration"},
@@ -85,12 +105,12 @@ PARAMETER_ENTITY_TYPES = {
 }
 
 PARAMETER_SECTION_FILTERS = {
-    "age": {"approval_criteria", "coverage_criteria", "formulary_table", "unknown"},
-    "step": {"step_therapy", "approval_criteria", "coverage_criteria", "formulary_table", "unknown"},
+    "age": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization", "step_therapy", "unknown"},
+    "step": {"step_therapy", "approval_criteria", "coverage_criteria", "unknown"},
     "quantity": {"quantity_limit", "formulary_table", "unknown"},
-    "specialist": {"approval_criteria", "coverage_criteria", "unknown"},
-    "tb": {"approval_criteria", "coverage_criteria", "unknown"},
-    "authorization": {"initial_authorization", "approval_criteria", "unknown"},
+    "specialist": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization", "step_therapy", "unknown"},
+    "tb": {"approval_criteria", "coverage_criteria", "initial_authorization", "reauthorization", "step_therapy", "unknown"},
+    "authorization": {"initial_authorization", "approval_criteria", "coverage_criteria", "unknown"},
     "reauthorization": {"reauthorization", "continuation", "approval_criteria", "unknown"},
 }
 
@@ -152,6 +172,8 @@ class DocumentRetrievalIndex:
         self.chunk_mentions = self._chunk_mention_index(mentions)
         self.entity_mentions = self._entity_text_index(mentions)
         self.table_chunks = [c for c in chunks if c.chunk_type == "table_row_chunk"]
+        self.section_chunk_by_section_id = self._build_section_chunk_index(chunks)
+        self.section_children_by_section_id = self._build_section_children_index(chunks)
 
         self.chunk_ids = list(self.chunk_by_id.keys())
         self.chunk_texts = [self.chunk_by_id[cid].text for cid in self.chunk_ids]
@@ -399,6 +421,7 @@ class DocumentRetrievalIndex:
             partial = self._hybrid_search_single(
                 query_text=variant,
                 brand=brand,
+                parameter_family=parameter_family,
                 entity_filters=entity_filters,
                 section_type_filters=section_type_filters,
                 top_k=top_k,
@@ -457,6 +480,7 @@ class DocumentRetrievalIndex:
         self,
         query_text: str,
         brand: str,
+        parameter_family: str,
         entity_filters: set[str],
         section_type_filters: set[str],
         top_k: int,
@@ -493,8 +517,92 @@ class DocumentRetrievalIndex:
                 if chunk.section_type in {"background", "references"}
                 else 0.0
             )
+            family_adjust = 0.0
+            text_norm = normalize_key(chunk.text)
+            if parameter_family == "step":
+                step_strong_markers = [
+                    "step therapy",
+                    "therapeutic failure",
+                    "failure",
+                    "intolerance",
+                    "contraindication",
+                    "must try",
+                    "all of the following",
+                    "trial and failure",
+                    "tried and failed",
+                ]
+                step_weak_markers = ["preferred", "non-preferred"]
+                has_step_strong = any(marker in text_norm for marker in step_strong_markers)
+                has_step_weak = any(marker in text_norm for marker in step_weak_markers)
+                has_dosing_noise = any(
+                    marker in text_norm
+                    for marker in ["dosage", "dose", "mg", "ml", "every 8 weeks", "every 12 weeks"]
+                )
+                if chunk.section_type in {"formulary_table", "quantity_limit"}:
+                    family_adjust -= 0.10
+                if has_step_strong:
+                    family_adjust += 0.08
+                elif has_step_weak:
+                    family_adjust -= 0.06
+                else:
+                    family_adjust -= 0.20
+                if has_dosing_noise and not has_step_strong:
+                    family_adjust -= 0.12
+            elif parameter_family == "quantity":
+                has_quantity_marker = any(
+                    k in text_norm
+                    for k in [
+                        "quantity limit",
+                        "quantity limitations",
+                        "days supply",
+                        "vial",
+                        "syringe",
+                        "pen",
+                        "autoinjector",
+                    ]
+                )
+                has_quantity_numeric = bool(
+                    re.search(
+                        r"\b\d+\s*(vials?|syringes?|pens?|autoinjectors?|weeks?|days?|mg|ml)\b",
+                        text_norm,
+                    )
+                )
+                if any(
+                    k in text_norm
+                    for k in [
+                        "quantity limit",
+                        "quantity limitations",
+                        "induction therapy",
+                        "maintenance therapy",
+                    ]
+                ):
+                    family_adjust += 0.08
+                if has_quantity_marker:
+                    family_adjust += 0.10
+                else:
+                    family_adjust -= 0.16
+                if has_quantity_numeric:
+                    family_adjust += 0.08
+                else:
+                    family_adjust -= 0.08
+                if chunk.section_type in {"approval_criteria", "reauthorization", "continuation"} and not has_quantity_numeric:
+                    family_adjust -= 0.12
+                if any(k in text_norm for k in ["tb test", "tuberculosis", "contraindication", "therapeutic failure"]) and not has_quantity_marker:
+                    family_adjust -= 0.14
+                if chunk.section_type in {"background", "references"}:
+                    family_adjust -= 0.12
+            elif parameter_family == "age":
+                if re.search(r"\b(age|years? old|years of age|adult|pediatric|adolescent)\b", text_norm):
+                    family_adjust += 0.06
+                else:
+                    family_adjust -= 0.08
+            elif parameter_family in {"authorization", "reauthorization"}:
+                if "authorization of" in text_norm and "month" in text_norm:
+                    family_adjust += 0.06
+            if chunk.chunk_type == "page_chunk" and len(chunk.text) > 2200:
+                family_adjust -= 0.05
             base = (HYBRID_WEIGHT_BM25 * bm25) + (HYBRID_WEIGHT_NEURAL * neural)
-            final = base + entity_boost + scope_boost + section_penalty
+            final = base + entity_boost + scope_boost + section_penalty + family_adjust
             routes = []
             if bm25 > 0:
                 routes.append("bm25")
@@ -519,6 +627,7 @@ class DocumentRetrievalIndex:
                     "hybrid_base": round(base, 6),
                     "hybrid": round(final, 6),
                     "entity_boost": entity_boost,
+                    "family_adjust": round(family_adjust, 6),
                 },
                 graph_paths=[],
                 dense_score=neural,
@@ -567,23 +676,38 @@ class DocumentRetrievalIndex:
         brand_aliases: list[str],
     ) -> EvidenceMap:
         brand_nodes = self._find_brand_nodes(brand_aliases)
+        anchor_nodes = self._find_brand_anchor_nodes(
+            brand_aliases,
+            parameter_family=parameter_family,
+        )
+        graph_start_nodes = self.get_graph_start_nodes(
+            brand_aliases=brand_aliases,
+            parameter_family=parameter_family,
+            max_nodes=GRAPH_START_NODE_LIMIT,
+            brand_nodes=brand_nodes,
+            anchor_nodes=anchor_nodes,
+        )
         route_pool_extra = max(4, self.cfg.top_k_final // 2)
         graph_limit = self.cfg.top_k_graph + route_pool_extra
         hybrid_limit = self.cfg.top_k_keyword + route_pool_extra
         graph_hits: list[dict[str, Any]] = []
-        for node_id in brand_nodes[:6]:
-            graph_hits.extend(
-                self.graph_traverse(
-                    start_node=node_id,
-                    target_types={"Chunk", "EvidenceSpan", "Section", "TableRow"},
-                    max_depth=5,
-                    parameter_family=parameter_family,
-                    top_k=max(25, graph_limit),
-                )
+        raw_graph_hit_count = 0
+        for node_id in graph_start_nodes[:12]:
+            node_hits = self.graph_traverse(
+                start_node=node_id,
+                target_types={"Chunk", "EvidenceSpan", "Section", "TableRow"},
+                max_depth=5,
+                parameter_family=parameter_family,
+                top_k=max(25, graph_limit),
             )
+            raw_graph_hit_count += len(node_hits)
+            graph_hits.extend(node_hits)
         graph_hits = sorted(graph_hits, key=lambda x: x["score"], reverse=True)[:graph_limit]
 
-        graph_candidates = self._graph_hits_to_candidates(graph_hits)
+        graph_candidates = self._graph_hits_to_candidates(
+            graph_hits,
+            parameter_family=parameter_family,
+        )
 
         entity_filters = PARAMETER_ENTITY_TYPES.get(parameter_family, set())
         query_text = PARAMETER_QUERIES.get(parameter_family, parameter_family)
@@ -599,6 +723,14 @@ class DocumentRetrievalIndex:
         )
         fusion_debug: dict[str, Any] = {}
         fused = self._fuse_candidates(graph_candidates, hybrid, parameter_family, debug=fusion_debug)
+        parent_child_debug: dict[str, Any] = {}
+        fused = self._augment_with_parent_child(
+            fused,
+            parameter_family=parameter_family,
+            debug=parent_child_debug,
+        )
+        final_limit = max(self.cfg.top_k_final + route_pool_extra, self.cfg.top_k_final)
+        fused = fused[:final_limit]
         required_slots = self._required_slots(parameter_family)
         coverage = self._coverage_status(parameter_family, fused)
         continuation = self._continuation_links(fused)
@@ -614,7 +746,7 @@ class DocumentRetrievalIndex:
                 self.filename,
                 brand,
                 parameter_family,
-                len(brand_nodes),
+                len(graph_start_nodes),
                 len(graph_candidates),
                 len(hybrid),
                 len(fused),
@@ -649,6 +781,8 @@ class DocumentRetrievalIndex:
             conflicts=conflicts,
             debug={
                 "brand_nodes": brand_nodes,
+                "anchor_nodes": anchor_nodes,
+                "graph_start_nodes": graph_start_nodes,
                 "query_text": query_text,
                 "query_variants": hybrid_debug.get("query_variants", []),
                 "entity_filters": sorted(entity_filters),
@@ -659,12 +793,14 @@ class DocumentRetrievalIndex:
                     "top_k_final": self.cfg.top_k_final,
                 },
                 "graph": {
+                    "raw_hit_count": raw_graph_hit_count,
                     "hit_count": len(graph_hits),
                     "candidate_count": len(graph_candidates),
                     "top": [self._candidate_snapshot(c) for c in graph_candidates[:8]],
                 },
                 "hybrid": hybrid_debug,
                 "fusion": fusion_debug,
+                "parent_child": parent_child_debug,
                 "final": {
                     "coverage_status": coverage,
                     "required_slots": required_slots,
@@ -851,10 +987,12 @@ class DocumentRetrievalIndex:
             debug["ranked_after_merge_count"] = len(ranked)
             debug["ranked_after_merge_top"] = [self._candidate_snapshot(c) for c in ranked[:12]]
 
-        per_route_min = max(1, self.cfg.top_k_final // 2)
+        per_route_min = max(1, self.cfg.top_k_final // 3)
         lead_target = max(self.cfg.top_k_final + FUSION_LEAD_EXTRA, self.cfg.top_k_final)
         selected: list[RetrievalCandidate] = []
         selected_ids: set[str] = set()
+        top_score = max(float(c.final_score) for c in ranked) if ranked else 0.0
+        graph_floor = max(GRAPH_ROUTE_MIN_SCORE_FLOOR, top_score * 0.45)
 
         def add_if_new(candidate: RetrievalCandidate) -> bool:
             if candidate.canonical_id in selected_ids:
@@ -870,6 +1008,9 @@ class DocumentRetrievalIndex:
                     break
                 if not predicate(candidate):
                     continue
+                if predicate is has_graph_route and not has_hybrid_route(candidate):
+                    if float(candidate.final_score) < graph_floor:
+                        continue
                 if add_if_new(candidate):
                     count += 1
 
@@ -878,6 +1019,7 @@ class DocumentRetrievalIndex:
         if debug is not None:
             debug["route_minimum"] = per_route_min
             debug["lead_target"] = lead_target
+            debug["graph_floor"] = round(graph_floor, 6)
             debug["selected_after_route_balancing_count"] = len(selected)
             debug["selected_after_route_balancing"] = [self._candidate_snapshot(c) for c in selected[:12]]
         for candidate in ranked:
@@ -885,7 +1027,8 @@ class DocumentRetrievalIndex:
                 break
             add_if_new(candidate)
 
-        ordered = selected + [c for c in ranked if c.canonical_id not in selected_ids]
+        selected_sorted = sorted(selected, key=lambda c: c.final_score, reverse=True)
+        ordered = selected_sorted + [c for c in ranked if c.canonical_id not in selected_ids]
         non_bg = [c for c in ordered if c.section_type not in {"background", "references"}]
         bg = [c for c in ordered if c.section_type in {"background", "references"}]
         ordered = non_bg + bg
@@ -929,8 +1072,261 @@ class DocumentRetrievalIndex:
             "text_preview": text_preview,
         }
 
-    def _graph_hits_to_candidates(self, hits: list[dict[str, Any]]) -> list[RetrievalCandidate]:
-        out: list[RetrievalCandidate] = []
+    def _candidate_from_chunk(
+        self,
+        *,
+        chunk: ChunkRecord,
+        canonical_id: str,
+        candidate_type: str,
+        routes: list[str],
+        route_scores: dict[str, float],
+        final_score: float,
+        kept_reason: str,
+        graph_paths: list[list[str]] | None = None,
+    ) -> RetrievalCandidate:
+        return RetrievalCandidate(
+            canonical_id=canonical_id,
+            candidate_type=candidate_type,
+            filename=self.filename,
+            page=chunk.page_start,
+            section_id=chunk.section_id,
+            section_type=chunk.section_type,
+            text=chunk.text,
+            scope_hint=chunk.scope_hint,
+            entities=sorted({m.entity_type for m in self.chunk_mentions.get(chunk.chunk_id, [])}),
+            retrieval_routes=sorted(set(routes)),
+            route_scores={k: float(v) for k, v in route_scores.items() if isinstance(v, (int, float))},
+            graph_paths=graph_paths or [],
+            dense_score=0.0,
+            keyword_hits=[],
+            entity_hits=[],
+            final_score=float(final_score),
+            kept_reason=kept_reason,
+        )
+
+    @staticmethod
+    def _merge_candidate_inplace(existing: RetrievalCandidate, incoming: RetrievalCandidate) -> None:
+        existing.retrieval_routes = sorted(set(existing.retrieval_routes + incoming.retrieval_routes))
+        for key, value in incoming.route_scores.items():
+            prev = existing.route_scores.get(key)
+            if not isinstance(prev, (int, float)) or float(value) > float(prev):
+                existing.route_scores[key] = float(value)
+        existing.graph_paths.extend(incoming.graph_paths)
+        existing.keyword_hits = sorted(set(existing.keyword_hits + incoming.keyword_hits))
+        existing.entity_hits = sorted(set(existing.entity_hits + incoming.entity_hits))
+        existing.entities = sorted(set(existing.entities + incoming.entities))
+        existing.final_score = max(existing.final_score, incoming.final_score)
+
+    @staticmethod
+    def _family_terms(parameter_family: str) -> set[str]:
+        terms: set[str] = set()
+        base = normalize_space(PARAMETER_QUERIES.get(parameter_family, ""))
+        variants = PARAMETER_QUERY_VARIANTS.get(parameter_family, [])
+        source = [base] + list(variants)
+        for text in source:
+            for token in re.findall(r"[a-z0-9]+", normalize_key(text)):
+                if len(token) < 3:
+                    continue
+                terms.add(token)
+        return terms
+
+    def _family_child_relevance(
+        self,
+        *,
+        chunk: ChunkRecord,
+        parameter_family: str,
+        family_terms: set[str],
+    ) -> float:
+        text_norm = normalize_key(chunk.text)
+        if not text_norm:
+            return -0.5
+        score = 0.0
+        hit_count = sum(1 for term in family_terms if term in text_norm)
+        score += min(hit_count, 8) * 0.08
+        if parameter_family == "quantity":
+            if chunk.chunk_type == "table_row_chunk":
+                score += 0.22
+            if chunk.section_type == "quantity_limit":
+                score += 0.18
+            if re.search(r"\b\d+\s*(vials?|syringes?|pens?|autoinjectors?|weeks?|days?|mg|ml)\b", text_norm):
+                score += 0.15
+        elif parameter_family == "step":
+            if chunk.section_type in {"step_therapy", "approval_criteria"}:
+                score += 0.18
+            if any(
+                marker in text_norm
+                for marker in ["therapeutic failure", "intolerance", "contraindication", "step therapy", "must try"]
+            ):
+                score += 0.16
+        elif parameter_family in {"authorization", "reauthorization"}:
+            if "authorization of" in text_norm and "month" in text_norm:
+                score += 0.14
+        elif parameter_family == "age":
+            if re.search(r"\b(age|years? old|years of age|adult|pediatric|adolescent)\b", text_norm):
+                score += 0.14
+        if chunk.section_type in {"background", "references"}:
+            score -= 0.20
+        return score
+
+    def _augment_with_parent_child(
+        self,
+        candidates: list[RetrievalCandidate],
+        parameter_family: str,
+        debug: dict[str, Any] | None = None,
+    ) -> list[RetrievalCandidate]:
+        if not candidates:
+            return []
+
+        merged: dict[str, RetrievalCandidate] = {}
+        for candidate in candidates:
+            merged[candidate.canonical_id] = candidate
+
+        seed_limit = max(self.cfg.top_k_final + FUSION_LEAD_EXTRA, self.cfg.top_k_final)
+        family_terms = self._family_terms(parameter_family)
+        parent_added = 0
+        child_added = 0
+
+        for seed in candidates[:seed_limit]:
+            section_id = str(seed.section_id or "")
+            if not section_id:
+                continue
+
+            parent_chunk = self.section_chunk_by_section_id.get(section_id)
+            if parent_chunk is not None and parent_chunk.chunk_id != seed.canonical_id:
+                parent_score = (0.92 * float(seed.final_score)) + PARENT_CONTEXT_ROUTE_BONUS
+                parent_candidate = self._candidate_from_chunk(
+                    chunk=parent_chunk,
+                    canonical_id=parent_chunk.chunk_id,
+                    candidate_type="parent_section",
+                    routes=list(seed.retrieval_routes) + ["parent_context"],
+                    route_scores=dict(seed.route_scores) | {"parent_context": PARENT_CONTEXT_ROUTE_BONUS},
+                    final_score=parent_score,
+                    kept_reason="parent_child_expand",
+                    graph_paths=list(seed.graph_paths),
+                )
+                existing_parent = merged.get(parent_candidate.canonical_id)
+                if existing_parent is None:
+                    merged[parent_candidate.canonical_id] = parent_candidate
+                    parent_added += 1
+                else:
+                    self._merge_candidate_inplace(existing_parent, parent_candidate)
+
+            children = self.section_children_by_section_id.get(section_id, [])
+            scored_children: list[tuple[float, ChunkRecord]] = []
+            for child in children:
+                if child.chunk_id == seed.canonical_id:
+                    continue
+                relevance = self._family_child_relevance(
+                    chunk=child,
+                    parameter_family=parameter_family,
+                    family_terms=family_terms,
+                )
+                if relevance <= 0:
+                    continue
+                scored_children.append((relevance, child))
+            scored_children.sort(key=lambda x: x[0], reverse=True)
+
+            for relevance, child in scored_children[:2]:
+                child_score = (0.86 * float(seed.final_score)) + (0.12 * relevance) + CHILD_CONTEXT_ROUTE_BONUS
+                child_candidate = self._candidate_from_chunk(
+                    chunk=child,
+                    canonical_id=child.chunk_id,
+                    candidate_type="child_chunk",
+                    routes=list(seed.retrieval_routes) + ["child_context"],
+                    route_scores=dict(seed.route_scores) | {"child_context": round(relevance, 6)},
+                    final_score=child_score,
+                    kept_reason="parent_child_expand",
+                    graph_paths=list(seed.graph_paths),
+                )
+                existing_child = merged.get(child_candidate.canonical_id)
+                if existing_child is None:
+                    merged[child_candidate.canonical_id] = child_candidate
+                    child_added += 1
+                else:
+                    self._merge_candidate_inplace(existing_child, child_candidate)
+
+        out = sorted(merged.values(), key=lambda c: c.final_score, reverse=True)
+        if debug is not None:
+            debug["seed_limit"] = seed_limit
+            debug["parent_added"] = parent_added
+            debug["child_added"] = child_added
+            debug["total_after_expand"] = len(out)
+            debug["top_after_expand"] = [self._candidate_snapshot(c) for c in out[:12]]
+        return out
+
+    def _graph_hits_to_candidates(
+        self,
+        hits: list[dict[str, Any]],
+        *,
+        parameter_family: str | None = None,
+    ) -> list[RetrievalCandidate]:
+        merged: dict[str, RetrievalCandidate] = {}
+        entity_filters = PARAMETER_ENTITY_TYPES.get(parameter_family or "", set())
+        family_terms = self._family_terms(parameter_family or "")
+
+        def _graph_score_adjust(chunk: ChunkRecord, mention_types: set[str]) -> float:
+            adjust = 0.0
+            if chunk.section_type in {"background", "references"}:
+                adjust += GRAPH_BACKGROUND_SECTION_PENALTY
+            elif chunk.section_type == "unknown":
+                adjust += GRAPH_UNKNOWN_SECTION_PENALTY
+
+            if entity_filters:
+                if mention_types & entity_filters:
+                    adjust += GRAPH_ENTITY_MATCH_BONUS
+                else:
+                    adjust += GRAPH_ENTITY_MISS_PENALTY
+
+            if parameter_family:
+                family_relevance = self._family_child_relevance(
+                    chunk=chunk,
+                    parameter_family=parameter_family,
+                    family_terms=family_terms,
+                )
+                adjust += max(
+                    -GRAPH_MAX_ADJUST_ABS,
+                    min(GRAPH_MAX_ADJUST_ABS, family_relevance * GRAPH_FAMILY_RELEVANCE_WEIGHT),
+                )
+            return adjust
+
+        def _append_chunk_candidate(
+            *,
+            canonical_id: str,
+            chunk: ChunkRecord,
+            hit_score: float,
+            hit_path: list[str],
+            candidate_type: str,
+            kept_reason: str,
+        ) -> None:
+            mention_types = {m.entity_type for m in self.chunk_mentions.get(chunk.chunk_id, [])}
+            adjusted_score = float(hit_score) + _graph_score_adjust(chunk, mention_types)
+            if adjusted_score < GRAPH_MIN_CANDIDATE_SCORE:
+                return
+            candidate = RetrievalCandidate(
+                canonical_id=canonical_id,
+                candidate_type=candidate_type,
+                filename=self.filename,
+                page=chunk.page_start,
+                section_id=chunk.section_id,
+                section_type=chunk.section_type,
+                text=chunk.text,
+                scope_hint=chunk.scope_hint,
+                entities=sorted(mention_types),
+                retrieval_routes=["graph"],
+                route_scores={"graph": round(adjusted_score, 6)},
+                graph_paths=[hit_path],
+                dense_score=0.0,
+                keyword_hits=[],
+                entity_hits=sorted(mention_types & entity_filters),
+                final_score=round(adjusted_score, 6),
+                kept_reason=kept_reason,
+            )
+            existing = merged.get(canonical_id)
+            if existing is None:
+                merged[canonical_id] = candidate
+            else:
+                self._merge_candidate_inplace(existing, candidate)
+
         for hit in hits:
             terminal = hit["terminal_node"]
             node = self.node_by_id.get(terminal)
@@ -941,54 +1337,61 @@ class DocumentRetrievalIndex:
                 chunk = self.chunk_by_id.get(cid)
                 if chunk is None:
                     continue
-                out.append(
-                    RetrievalCandidate(
-                        canonical_id=cid,
-                        candidate_type="chunk",
-                        filename=self.filename,
-                        page=chunk.page_start,
-                        section_id=chunk.section_id,
-                        section_type=chunk.section_type,
-                        text=chunk.text,
-                        scope_hint=chunk.scope_hint,
-                        entities=sorted({m.entity_type for m in self.chunk_mentions.get(cid, [])}),
-                        retrieval_routes=["graph"],
-                        route_scores={"graph": hit["score"]},
-                        graph_paths=[hit["path"]],
-                        dense_score=0.0,
-                        keyword_hits=[],
-                        entity_hits=[],
-                        final_score=float(hit["score"]),
-                        kept_reason="graph",
-                    )
+                _append_chunk_candidate(
+                    canonical_id=cid,
+                    chunk=chunk,
+                    hit_score=float(hit["score"]),
+                    hit_path=hit["path"],
+                    candidate_type="chunk",
+                    kept_reason="graph",
                 )
             elif node.node_type == "EvidenceSpan":
                 parent_chunk_id = _chunk_id_from_span(node.node_id)
                 chunk = self.chunk_by_id.get(parent_chunk_id)
                 if chunk is None:
                     continue
-                out.append(
-                    RetrievalCandidate(
-                        canonical_id=parent_chunk_id,
-                        candidate_type="evidence_span",
-                        filename=self.filename,
-                        page=chunk.page_start,
-                        section_id=chunk.section_id,
-                        section_type=chunk.section_type,
-                        text=chunk.text,
-                        scope_hint=chunk.scope_hint,
-                        entities=sorted({m.entity_type for m in self.chunk_mentions.get(parent_chunk_id, [])}),
-                        retrieval_routes=["graph"],
-                        route_scores={"graph": hit["score"]},
-                        graph_paths=[hit["path"]],
-                        dense_score=0.0,
-                        keyword_hits=[],
-                        entity_hits=[],
-                        final_score=float(hit["score"]),
-                        kept_reason="graph_span",
-                    )
+                _append_chunk_candidate(
+                    canonical_id=parent_chunk_id,
+                    chunk=chunk,
+                    hit_score=float(hit["score"]),
+                    hit_path=hit["path"],
+                    candidate_type="evidence_span",
+                    kept_reason="graph_span",
                 )
-        return out
+            elif node.node_type == "TableRow":
+                row_chunk_id = str(node.metadata.get("row_chunk_id", ""))
+                chunk = self.chunk_by_id.get(row_chunk_id or node.node_id)
+                if chunk is not None:
+                    _append_chunk_candidate(
+                        canonical_id=row_chunk_id or chunk.chunk_id,
+                        chunk=chunk,
+                        hit_score=float(hit["score"]),
+                        hit_path=hit["path"],
+                        candidate_type="table_row",
+                        kept_reason="graph_table_row",
+                    )
+            elif node.node_type == "Section":
+                section = self.section_by_id.get(node.node_id)
+                if section is None:
+                    continue
+                section_chunk = next(
+                    (
+                        c
+                        for c in self.chunks
+                        if c.section_id == section.section_id and c.chunk_type == "section_chunk"
+                    ),
+                    None,
+                )
+                if section_chunk is not None:
+                    _append_chunk_candidate(
+                        canonical_id=section_chunk.chunk_id,
+                        chunk=section_chunk,
+                        hit_score=float(hit["score"]),
+                        hit_path=hit["path"],
+                        candidate_type="section",
+                        kept_reason="graph_section",
+                    )
+        return sorted(merged.values(), key=lambda c: c.final_score, reverse=True)
 
     def _find_brand_nodes(self, aliases: list[str]) -> list[str]:
         alias_keys = {normalize_key(a) for a in aliases}
@@ -1002,6 +1405,133 @@ class DocumentRetrievalIndex:
             if cid and any(a in cid for a in alias_keys):
                 out.append(node.node_id)
         return sorted(set(out))
+
+    def _find_brand_anchor_nodes(
+        self,
+        aliases: list[str],
+        parameter_family: str | None = None,
+    ) -> list[str]:
+        alias_keys = {normalize_key(a) for a in aliases if a}
+        if not alias_keys:
+            return []
+        section_filters = PARAMETER_SECTION_FILTERS.get(parameter_family or "", set())
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def add(node_id: str) -> None:
+            if not node_id or node_id in seen:
+                return
+            seen.add(node_id)
+            out.append(node_id)
+
+        for mention in self.mentions:
+            if mention.entity_type not in {"brand_drug", "generic_drug"}:
+                continue
+            surface = normalize_key(mention.surface_text)
+            canonical = normalize_key(str(mention.canonical_id or ""))
+            if not (
+                surface in alias_keys
+                or any(a and _alias_token_match(canonical, a) for a in alias_keys)
+            ):
+                continue
+            chunk = self.chunk_by_id.get(mention.chunk_id)
+            if chunk and section_filters and chunk.section_type not in section_filters:
+                if chunk.section_type in {"background", "references"}:
+                    continue
+            if mention.chunk_id in self.node_by_id:
+                add(mention.chunk_id)
+            if chunk and chunk.section_id in self.node_by_id:
+                add(chunk.section_id)
+
+        if not out:
+            for chunk in self.chunks:
+                text_norm = normalize_key(chunk.text)
+                if any(alias and alias in text_norm for alias in alias_keys):
+                    if section_filters and chunk.section_type not in section_filters:
+                        if chunk.section_type in {"background", "references"}:
+                            continue
+                    if chunk.chunk_id in self.node_by_id:
+                        add(chunk.chunk_id)
+                    if chunk.section_id in self.node_by_id:
+                        add(chunk.section_id)
+
+        return out
+
+    def get_graph_start_nodes(
+        self,
+        *,
+        brand_aliases: list[str],
+        parameter_family: str,
+        max_nodes: int = GRAPH_START_NODE_LIMIT,
+        brand_nodes: list[str] | None = None,
+        anchor_nodes: list[str] | None = None,
+    ) -> list[str]:
+        brand_nodes = list(brand_nodes or self._find_brand_nodes(brand_aliases))
+        anchor_nodes = list(
+            anchor_nodes
+            or self._find_brand_anchor_nodes(brand_aliases, parameter_family=parameter_family)
+        )
+        section_filters = PARAMETER_SECTION_FILTERS.get(parameter_family, set())
+        family_terms = self._family_terms(parameter_family)
+
+        selected: list[str] = []
+        selected_set: set[str] = set()
+
+        scored_anchors: list[tuple[float, str]] = []
+        for node_id in anchor_nodes:
+            if node_id in selected_set:
+                continue
+            node = self.node_by_id.get(node_id)
+            if node is None:
+                continue
+            score = 0.0
+            if node.node_type == "Chunk":
+                chunk = self.chunk_by_id.get(node_id)
+                if chunk is None:
+                    continue
+                score += 0.55
+                score += self._family_child_relevance(
+                    chunk=chunk,
+                    parameter_family=parameter_family,
+                    family_terms=family_terms,
+                )
+                if section_filters and chunk.section_type in section_filters:
+                    score += 0.40
+                if chunk.section_type in {"background", "references"}:
+                    score -= 0.55
+            elif node.node_type == "Section":
+                section = self.section_by_id.get(node_id)
+                score += 0.35
+                if section and section_filters and section.section_type in section_filters:
+                    score += 0.35
+                if section and section.section_type in {"background", "references"}:
+                    score -= 0.45
+            elif node.node_type in {"Brand", "GenericDrug"}:
+                score += 0.60
+            else:
+                score += 0.10
+            scored_anchors.append((score, node_id))
+
+        scored_anchors.sort(key=lambda item: item[0], reverse=True)
+        for score, node_id in scored_anchors:
+            if len(selected) >= max_nodes:
+                break
+            if score <= -0.25:
+                continue
+            selected.append(node_id)
+            selected_set.add(node_id)
+
+        if len(selected) < max_nodes:
+            for node_id in brand_nodes:
+                if len(selected) >= max_nodes:
+                    break
+                if node_id not in self.node_by_id or node_id in selected_set:
+                    continue
+                selected.append(node_id)
+                selected_set.add(node_id)
+                if len(selected) >= min(max_nodes, len(scored_anchors) + GRAPH_START_BRAND_NODE_LIMIT):
+                    break
+        return selected
 
     @staticmethod
     def _build_adjacency(edges: list[GraphEdge]) -> dict[str, list[tuple[str, str, float]]]:
@@ -1029,6 +1559,31 @@ class DocumentRetrievalIndex:
         out: dict[str, list[EntityMention]] = defaultdict(list)
         for m in mentions:
             out[normalize_key(m.surface_text)].append(m)
+        return dict(out)
+
+    @staticmethod
+    def _build_section_chunk_index(chunks: list[ChunkRecord]) -> dict[str, ChunkRecord]:
+        out: dict[str, ChunkRecord] = {}
+        for chunk in chunks:
+            if chunk.chunk_type != "section_chunk":
+                continue
+            if chunk.section_id not in out:
+                out[chunk.section_id] = chunk
+        return out
+
+    @staticmethod
+    def _build_section_children_index(chunks: list[ChunkRecord]) -> dict[str, list[ChunkRecord]]:
+        out: dict[str, list[ChunkRecord]] = defaultdict(list)
+        allowed_types = {"table_row_chunk", "sliding_window", "page_chunk"}
+        for chunk in chunks:
+            if chunk.chunk_type not in allowed_types:
+                continue
+            out[chunk.section_id].append(chunk)
+        for section_id in list(out.keys()):
+            out[section_id] = sorted(
+                out[section_id],
+                key=lambda c: (c.page_start, c.chunk_type, c.chunk_id),
+            )
         return dict(out)
 
     @staticmethod
@@ -1102,7 +1657,7 @@ class DocumentRetrievalIndex:
             et = node.metadata.get("entity_type")
             if et in expected:
                 return 1.0
-        return 0.55
+        return 0.22
 
 
 def _scope_strength_from_path(path: list[str], node_by_id: dict[str, GraphNode]) -> float:
@@ -1125,6 +1680,18 @@ def _scope_to_boost(scope: str) -> float:
         "unknown": 0.0,
     }
     return mapping.get(scope, 0.0)
+
+
+def _alias_token_match(canonical: str, alias: str) -> bool:
+    if not canonical or not alias:
+        return False
+    if canonical == alias:
+        return True
+    if canonical.startswith(f"{alias}::") or canonical.endswith(f"::{alias}"):
+        return True
+    if f"::{alias}::" in canonical:
+        return True
+    return False
 
 
 def _chunk_id_from_span(span_id: str) -> str:

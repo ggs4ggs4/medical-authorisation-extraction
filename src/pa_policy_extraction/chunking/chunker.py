@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
+import re
 from typing import Any
 
 from pa_policy_extraction.config import ChunkingConfig
@@ -18,12 +19,16 @@ SECTION_RULES = {
         "approval criteria",
         "coverage criteria",
         "prior authorization criteria",
+        "criteria are met",
+        "all of the following",
         "criteria for use",
         "medical necessity",
     ],
     "initial_authorization": [
         "initial authorization",
         "length of authorization",
+        "authorization of",
+        "authorization may be granted",
         "initial request",
         "approved for",
     ],
@@ -31,11 +36,18 @@ SECTION_RULES = {
         "reauthorization",
         "renewal",
         "continuation",
+        "continuation requests",
+        "chart notes",
+        "positive clinical response",
         "continued therapy",
         "recertification",
     ],
     "quantity_limit": [
         "quantity limit",
+        "quantity limitations",
+        "medication quantity limit",
+        "induction therapy",
+        "maintenance therapy",
         "ql",
         "days supply",
         "dose limit",
@@ -50,31 +62,67 @@ SECTION_RULES = {
     "formulary_table": [
         "targeted immune modulators",
         "drug name",
+        "diagnosis",
+        "maintenance therapy",
         "indication",
+    ],
+    "references": [
+        "references",
+        "bibliography",
+        "et al",
+        "uptodate",
+        "cochrane",
+        "press release",
     ],
     "background": [
         "background",
-        "references",
         "fda",
         "clinical trial",
     ],
 }
 
+SECTION_PRIORITY = {
+    "quantity_limit": 0.22,
+    "step_therapy": 0.20,
+    "approval_criteria": 0.18,
+    "initial_authorization": 0.14,
+    "reauthorization": 0.13,
+    "formulary_table": 0.10,
+    "references": -0.30,
+    "background": 0.0,
+    "unknown": -0.05,
+}
+
 
 def _section_score(text: str) -> tuple[str, float, float]:
     lowered = normalize_key(text)
-    best_label = "unknown"
-    best_rule = 0.0
+    label_scores: dict[str, float] = {}
     for label, terms in SECTION_RULES.items():
         hits = sum(1 for term in terms if term in lowered)
         if hits > 0:
             score = min(1.0, hits / max(len(terms), 1) + 0.35)
-            if score > best_rule:
-                best_rule = score
-                best_label = label
+            label_scores[label] = score
 
-    if best_label == "unknown":
-        return best_label, 0.0, 0.0
+    if not label_scores:
+        return "unknown", 0.0, 0.0
+
+    if "background" in label_scores and any(
+        marker in lowered
+        for marker in [
+            "approval criteria",
+            "step therapy",
+            "quantity limit",
+            "authorization of",
+            "continuation requests",
+        ]
+    ):
+        label_scores["background"] = max(0.0, label_scores["background"] - 0.35)
+
+    best_label = max(
+        label_scores.keys(),
+        key=lambda label: (label_scores[label], SECTION_PRIORITY.get(label, 0.0)),
+    )
+    best_rule = float(label_scores.get(best_label, 0.0))
 
     # Lightweight semantic proxy: token overlap with section rule terms.
     tokens = set(lowered.split())
@@ -82,6 +130,51 @@ def _section_score(text: str) -> tuple[str, float, float]:
     semantic = len(tokens & term_tokens) / max(len(term_tokens), 1)
     semantic = round(min(1.0, semantic + 0.15), 3)
     return best_label, round(best_rule, 3), semantic
+
+
+def _looks_like_references_page(text: str) -> bool:
+    lowered = normalize_key(text)
+    if not lowered:
+        return False
+    if "references" in lowered or "bibliography" in lowered:
+        return True
+    citation_pattern_hits = len(re.findall(r"\b\d{1,3}\(\d{1,3}\):\d{1,5}\b", lowered))
+    numbered_ref_hits = len(re.findall(r"\b\d{1,3}\.\s+[a-z]", lowered))
+    marker_hits = 0
+    for marker in ["et al", "uptodate", "cochrane", "press release", "doi", "revised "]:
+        if marker in lowered:
+            marker_hits += 1
+    return citation_pattern_hits >= 2 or numbered_ref_hits >= 4 or marker_hits >= 3
+
+
+def _primary_heading(headings: list[str], normalized_text: str, page_num: int) -> str:
+    candidates = [normalize_space(h) for h in headings if normalize_space(h)]
+    if not candidates:
+        return f"Page {page_num}"
+    prioritized = []
+    for heading in candidates:
+        heading_norm = normalize_key(heading)
+        if not heading_norm:
+            continue
+        score = 0.0
+        if len(heading) <= 120:
+            score += 0.2
+        if len(heading.split()) <= 16:
+            score += 0.2
+        if any(term in heading_norm for terms in SECTION_RULES.values() for term in terms):
+            score += 0.7
+        if "wellmark blue cross" in heading_norm or "independent licensee" in heading_norm:
+            score -= 0.5
+        if "coverage policy -" in heading_norm:
+            score -= 0.4
+        if "page " in heading_norm and len(heading.split()) <= 3:
+            score -= 0.2
+        prioritized.append((score, heading))
+    if prioritized:
+        prioritized.sort(key=lambda x: x[0], reverse=True)
+        return prioritized[0][1]
+    preview = normalize_space(normalized_text[:120])
+    return preview if preview else f"Page {page_num}"
 
 
 class ChunkSectionBuilder:
@@ -118,9 +211,24 @@ class ChunkSectionBuilder:
         current_sem = 0.0
 
         for page in parsed.pages:
-            heading = page.headings[0] if page.headings else ""
-            base_text = f"{heading} {page.normalized_text[:700]}"
+            heading = _primary_heading(page.headings, page.normalized_text, page.page)
+            base_text = f"{heading} {page.normalized_text[:1200]}"
             label, rule_score, semantic_score = _section_score(base_text)
+            lowered = normalize_key(base_text)
+            if _looks_like_references_page(page.normalized_text) and not any(
+                marker in lowered
+                for marker in [
+                    "approval criteria",
+                    "coverage criteria",
+                    "step therapy",
+                    "quantity limit",
+                    "authorization of",
+                    "continuation requests",
+                ]
+            ):
+                label = "references"
+                rule_score = max(rule_score, 0.82)
+                semantic_score = max(semantic_score, 0.62)
 
             should_split = False
             if not current_pages:
@@ -282,9 +390,17 @@ class ChunkSectionBuilder:
     ) -> list[ChunkRecord]:
         rows: list[ChunkRecord] = []
         for table in tables:
+            if not ChunkSectionBuilder._is_policy_table(table):
+                continue
             section = section_by_page.get(table.page)
             section_id = section.section_id if section else f"{filename}::section::page{table.page}"
             section_type = section.section_type if section else "formulary_table"
+            table_text = normalize_key(" ".join(table.headers) + " " + table.nearby_text)
+            if "quantity limit" in table_text or "quantity limitations" in table_text:
+                section_type = "quantity_limit"
+            elif section_type == "unknown":
+                if any(k in table_text for k in ["diagnosis", "induction therapy", "maintenance therapy", "drug"]):
+                    section_type = "formulary_table"
             header_line = " | ".join(table.headers)
             for i, row in enumerate(table.rows):
                 row_line = " | ".join(row)
@@ -306,6 +422,47 @@ class ChunkSectionBuilder:
                     )
                 )
         return rows
+
+    @staticmethod
+    def _is_policy_table(table: TableRecord) -> bool:
+        rows_count = len(table.rows)
+        if rows_count == 0:
+            return False
+        combined = normalize_key(" ".join(table.headers) + " " + table.nearby_text + " " + table.caption)
+        if not combined:
+            return False
+        noise_terms = [
+            "references",
+            "policy history",
+            "clinical trial",
+            "et al",
+            "cochrane",
+            "journal",
+            "lancet",
+            "double blind",
+            "randomized",
+        ]
+        if any(term in combined for term in noise_terms):
+            return False
+        if rows_count > 180 and "quantity limit" not in combined:
+            return False
+        policy_terms = [
+            "approval criteria",
+            "quantity limit",
+            "quantity limitations",
+            "diagnosis",
+            "induction therapy",
+            "maintenance therapy",
+            "authorization",
+            "member",
+            "step therapy",
+            "tb",
+            "specialist",
+            "drug",
+        ]
+        if any(term in combined for term in policy_terms):
+            return True
+        return False
 
     @staticmethod
     def _brand_window_chunks(
@@ -388,4 +545,3 @@ def summarize_section_types(sections: list[SectionRecord]) -> dict[str, int]:
     for section in sections:
         out[section.section_type] += 1
     return dict(out)
-

@@ -16,15 +16,22 @@ LOGGER = get_logger(__name__)
 REQUIREMENT_SIGNALS = [
     "must try",
     "trial and failure",
+    "therapeutic failure",
+    "experienced therapeutic failure",
     "failed",
     "inadequate response",
+    "inadequate response or intolerance",
     "contraindication",
     "intolerance",
+    "all of the following",
+    "criteria are met",
     "preferred product",
     "non-preferred",
     "step therapy",
+    "prior authorization",
     "documentation",
     "positive clinical response",
+    "chart notes",
     "renewal",
     "continuation",
     "reauthorization",
@@ -34,24 +41,52 @@ SPECIALIST_TERMS = [
     "dermatologist",
     "rheumatologist",
     "gastroenterologist",
+    "hematologist",
+    "oncologist",
     "allergist",
     "immunologist",
+    "prescribed by",
+    "in consultation with",
     "specialist",
 ]
 
 THERAPY_TERMS = [
     "methotrexate",
+    "leflunomide",
+    "sulfasalazine",
     "cyclosporine",
     "acitretin",
     "topical",
     "dmard",
+    "non-biologic dmard",
+    "biologic",
     "systemic therapy",
     "phototherapy",
     "uvb",
     "puva",
 ]
 
-TEST_TERMS = ["tb test", "tuberculosis", "latent tb", "igra", "tuberculin"]
+TEST_TERMS = [
+    "tb test",
+    "tuberculosis",
+    "latent tb",
+    "negative tb",
+    "tst",
+    "ppd",
+    "igra",
+    "tuberculin",
+]
+
+QUANTITY_SIGNAL_TERMS = [
+    "quantity limit",
+    "quantity limits",
+    "quantity limitations",
+    "days supply",
+    "induction therapy",
+    "maintenance therapy",
+    "autoinjectors",
+    "prefilled syringes",
+]
 
 AGE_PAT = re.compile(
     r"(?:(>=?\s*\d{1,2})\s*(?:years?|yrs?)\s*(?:of age)?(?:\s*or older)?)|(?:adult patients?)",
@@ -62,7 +97,11 @@ DURATION_PAT = re.compile(
     flags=re.IGNORECASE,
 )
 QUANTITY_PAT = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(?:mg|ml|units?|vials?|syringes?|pens?)\s*(?:per|\/)\s*(?:\d+\s*(?:days?|months?)|month|year)",
+    r"(\d+(?:\.\d+)?)\s*(?:mg|ml|units?|vials?|syringes?|pens?|autoinjectors?)\s*(?:per|\/)\s*(?:\d+\s*(?:days?|weeks?|months?)|week|month|year)",
+    flags=re.IGNORECASE,
+)
+QUANTITY_FREQ_PAT = re.compile(
+    r"(?:within\s+the\s+first\s+\d+\s*(?:days?|weeks?|months?))|(?:every\s+\d+\s*(?:days?|weeks?|months?))",
     flags=re.IGNORECASE,
 )
 
@@ -155,6 +194,7 @@ class EntityTagger:
         mentions.extend(self._tag_terms(filename, chunk, SPECIALIST_TERMS, "specialist_type", 0.9))
         mentions.extend(self._tag_terms(filename, chunk, THERAPY_TERMS, "therapy", 0.85))
         mentions.extend(self._tag_terms(filename, chunk, TEST_TERMS, "tb_test", 0.9))
+        mentions.extend(self._tag_terms(filename, chunk, QUANTITY_SIGNAL_TERMS, "quantity_limit", 0.84))
 
         for m in AGE_PAT.finditer(text):
             raw = m.group(0)
@@ -204,6 +244,22 @@ class EntityTagger:
                     source_layer="deterministic",
                     confidence=0.86,
                     matched_pattern="quantity_regex",
+                )
+            )
+        for m in QUANTITY_FREQ_PAT.finditer(text):
+            raw = m.group(0)
+            mentions.append(
+                self._mk_mention(
+                    filename=filename,
+                    chunk=chunk,
+                    entity_type="quantity_limit",
+                    surface_text=raw,
+                    canonical_id=None,
+                    start=m.start(),
+                    end=m.end(),
+                    source_layer="deterministic",
+                    confidence=0.82,
+                    matched_pattern="quantity_frequency_regex",
                 )
             )
 
@@ -286,6 +342,8 @@ class EntityTagger:
             scope = "brand_specific"
         elif "generic_drug" in types:
             scope = "generic_specific"
+        elif "quantity_limit" in types and chunk.section_type in {"quantity_limit", "formulary_table"}:
+            scope = "brand_specific"
         elif "step_requirement_signal" in types and chunk.section_type in {"step_therapy", "approval_criteria"}:
             scope = "class_wide_includes_brand"
         elif chunk.section_type in {"background", "references"}:

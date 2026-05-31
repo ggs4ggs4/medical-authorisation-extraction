@@ -5,13 +5,13 @@ import difflib
 import json
 import logging
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from pa_policy_extraction.models import ExtractionResult, FieldValue
+from pa_policy_extraction.utils.llm_json_client import call_llm_json
 from pa_policy_extraction.utils.logging import get_logger
-from pa_policy_extraction.utils.secrets import resolve_google_api_key
+from pa_policy_extraction.utils.secrets import resolve_llm_api_key, validate_llm_model_selection
 from pa_policy_extraction.utils.text import normalize_key, normalize_space
 
 from .heuristic_extractor import HeuristicExtractor
@@ -72,10 +72,10 @@ NOT_FOUND_MARKERS = {
 }
 
 TEXT_FIELD_MAXLEN = {
-    "Step Therapy Requirements Documented in Policy": 1800,
-    "Quantity Limits": 700,
+    "Step Therapy Requirements Documented in Policy": 1200,
+    "Quantity Limits": 520,
     "Specialist Types": 240,
-    "Reauthorization Requirements Documented in Policy": 2200,
+    "Reauthorization Requirements Documented in Policy": 900,
 }
 
 FAMILY_KEYWORDS = {
@@ -205,6 +205,9 @@ NEGATIVE_SNIPPET_KEYWORDS = [
     "experimental, investigational, or unproven",
     "cpt code",
     "dosage and administration",
+    "independent licensee",
+    "coverage policy -",
+    "pharmacy policy bulletin",
 ]
 
 GLOBAL_NOISE_KEYWORDS = [
@@ -214,6 +217,10 @@ GLOBAL_NOISE_KEYWORDS = [
     "study authors",
     "double blind",
     "randomized trial",
+    "wellmark blue cross and blue shield",
+    "all rights reserved",
+    "press release",
+    "revised november",
 ]
 
 FIELD_SECTION_ALLOW = {
@@ -344,33 +351,16 @@ RETRIEVAL_ROUTE_PRIORITIES = {
 
 PASS_PLAN = [
     {
-        "name": "pass1_broad",
+        "name": "pass1_single",
         "enabled": True,
         "use_selector": False,
         "max_snippets_per_family": 7,
         "max_snippets_per_field": 4,
-        "max_total_snippets": 40,
-        "max_context_chars": 95000,
-    },
-    {
-        "name": "pass2_targeted",
-        "enabled": True,
-        "use_selector": False,
-        "max_snippets_per_family": 9,
-        "max_snippets_per_field": 4,
         "max_total_snippets": 34,
-        "max_context_chars": 90000,
-    },
-    {
-        "name": "pass3_recovery",
-        "enabled": False,
-        "use_selector": False,
-        "max_snippets_per_family": 11,
-        "max_snippets_per_field": 5,
-        "max_total_snippets": 46,
-        "max_context_chars": 120000,
+        "max_context_chars": 105000,
     },
 ]
+DEFAULT_EXTRACTION_FAMILY_MAX_WORKERS = 3
 
 
 class ExtractionEngine:
@@ -378,13 +368,50 @@ class ExtractionEngine:
         self,
         alias_registry: dict[str, Any],
         enable_llm: bool = False,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str = "llama-3.3-70b-versatile",
+        model_provider_override: str = "",
+        family_max_workers: int = DEFAULT_EXTRACTION_FAMILY_MAX_WORKERS,
+        llm_call_delay_seconds: float = 0.0,
+        field_rules: dict[str, str] | None = None,
     ) -> None:
         self.alias_registry = alias_registry
         self.enable_llm = enable_llm
         self.model_name = model_name
+        self.model_provider_override = str(model_provider_override or "").strip()
+        self.family_max_workers = max(1, int(family_max_workers))
+        self.llm_call_delay_seconds = max(0.0, float(llm_call_delay_seconds))
+        self.field_rules = self._canonicalize_field_rules(field_rules or {})
         self.heuristic = HeuristicExtractor(alias_registry)
         self._last_llm_diagnostics: dict[str, Any] = {}
+        self._last_pass_records: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _canonicalize_field_rules(field_rules: dict[str, str]) -> dict[str, str]:
+        canonical: dict[str, str] = {}
+        by_norm = {normalize_key(field): field for field in TARGET_FIELDS}
+        for raw_name, raw_rule in field_rules.items():
+            norm_name = normalize_key(str(raw_name))
+            canonical_name = by_norm.get(norm_name)
+            if canonical_name is None:
+                close = difflib.get_close_matches(norm_name, list(by_norm.keys()), n=1, cutoff=0.8)
+                if close:
+                    canonical_name = by_norm[close[0]]
+            if canonical_name is None:
+                continue
+            cleaned_rule = normalize_space(str(raw_rule))
+            if not cleaned_rule:
+                continue
+            existing = canonical.get(canonical_name, "")
+            canonical[canonical_name] = cleaned_rule if len(cleaned_rule) >= len(existing) else existing
+        return canonical
+
+    def _rules_for_fields(self, target_fields: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for field_name in target_fields:
+            rule = self.field_rules.get(field_name, "")
+            if rule:
+                out[field_name] = rule
+        return out
 
     def extract(
         self,
@@ -399,13 +426,21 @@ class ExtractionEngine:
         heuristic_result = self.heuristic.extract_all_fields(
             filename, brand, indication, packets_by_family
         )
-        api_key, api_key_source = resolve_google_api_key()
+        model_ok, model_error = validate_llm_model_selection(
+            self.model_name,
+            provider_override=self.model_provider_override,
+        )
+        api_key, api_key_source = resolve_llm_api_key(
+            self.model_name,
+            provider_override=self.model_provider_override,
+        )
         trace = {
             "timestamp_utc": dt.datetime.utcnow().isoformat(),
             "enable_llm": self.enable_llm,
             "api_key_present": bool(api_key),
             "api_key_source": api_key_source,
             "model_requested": self.model_name,
+            "model_provider_override": self.model_provider_override,
             "llm_called": False,
             "llm_success": False,
             "fallback_reason": "",
@@ -423,13 +458,19 @@ class ExtractionEngine:
             heuristic_result.raw_output = {"llm_trace": trace}
             return heuristic_result
 
+        if not model_ok:
+            trace["fallback_reason"] = "invalid_llm_model_selection"
+            trace["fallback_reason_detail"] = model_error
+            heuristic_result.raw_output = {"llm_trace": trace}
+            return heuristic_result
+
         if not api_key:
-            trace["fallback_reason"] = "missing_google_api_key"
+            trace["fallback_reason"] = "missing_llm_api_key"
             heuristic_result.raw_output = {"llm_trace": trace}
             return heuristic_result
 
         self._last_llm_diagnostics = {}
-        llm_out = self._try_gemini_extraction(
+        llm_out = self._try_llm_extraction(
             filename,
             brand,
             indication,
@@ -503,7 +544,7 @@ class ExtractionEngine:
             },
         )
 
-    def _try_gemini_extraction(
+    def _try_llm_extraction(
         self,
         filename: str,
         brand: str,
@@ -522,23 +563,8 @@ class ExtractionEngine:
         }
 
         try:
-            from google import genai
-            from google.genai import types
-        except Exception as exc:  # noqa: BLE001
-            diagnostics["failure_reason"] = "package_unavailable"
-            diagnostics["exception_class"] = exc.__class__.__name__
-            diagnostics["exception"] = str(exc)
-            self._last_llm_diagnostics = diagnostics
-            LOGGER.warning(
-                "Gemini package unavailable, falling back to heuristics: %s", exc
-            )
-            return None
-
-        try:
-            client = genai.Client(api_key=api_key)
             llm_out = self._run_multi_pass_extraction(
-                client=client,
-                types_mod=types,
+                api_key=api_key,
                 filename=filename,
                 brand=brand,
                 indication=indication,
@@ -548,6 +574,11 @@ class ExtractionEngine:
             )
             if llm_out is None:
                 diagnostics["failure_reason"] = "no_successful_llm_pass"
+                diagnostics["passes"] = list(self._last_pass_records)
+                diagnostics["pass_count"] = len(self._last_pass_records)
+                diagnostics["failed_pass_count"] = len(
+                    [p for p in self._last_pass_records if not bool(p.get("success", False))]
+                )
                 self._last_llm_diagnostics = diagnostics
                 return None
 
@@ -568,13 +599,12 @@ class ExtractionEngine:
             diagnostics["exception_class"] = exc.__class__.__name__
             diagnostics["exception"] = str(exc)
             self._last_llm_diagnostics = diagnostics
-            LOGGER.warning("Gemini extraction failed; fallback to heuristics: %s", exc)
+            LOGGER.warning("LLM extraction failed; fallback to heuristics: %s", exc)
             return None
 
     def _run_multi_pass_extraction(
         self,
-        client: Any,
-        types_mod: Any,
+        api_key: str,
         filename: str,
         brand: str,
         indication: str,
@@ -585,6 +615,7 @@ class ExtractionEngine:
         active_target_fields = self._resolve_target_fields(target_fields)
         combined_payload: dict[str, Any] = {}
         pass_records: list[dict[str, Any]] = []
+        self._last_pass_records = []
         usage_passes: list[Any] = []
         total_latency = 0
         total_candidates = 0
@@ -599,7 +630,7 @@ class ExtractionEngine:
                 combined_payload,
                 target_fields=active_target_fields,
             )
-            if pass_cfg["name"] == "pass1_broad":
+            if not combined_payload:
                 pass_target_fields = list(active_target_fields)
             else:
                 pass_target_fields = list(missing_fields)
@@ -626,13 +657,20 @@ class ExtractionEngine:
             if not family_jobs:
                 continue
 
-            workers = max(1, len(family_jobs))
+            workers = max(1, min(self.family_max_workers, len(family_jobs)))
+            LOGGER.info(
+                "LLM pass parallel plan | file=%s | brand=%s | pass=%s | families=%s | workers=%s",
+                filename,
+                brand,
+                pass_cfg["name"],
+                len(family_jobs),
+                workers,
+            )
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 future_map = {
                     executor.submit(
                         self._execute_family_pass,
-                        client=client,
-                        types_mod=types_mod,
+                        api_key=api_key,
                         filename=filename,
                         brand=brand,
                         indication=indication,
@@ -733,6 +771,8 @@ class ExtractionEngine:
                     pass_record["candidate_count"] = pass_meta.get("candidate_count")
                     pass_record["latency_ms"] = pass_meta.get("latency_ms")
                     pass_record["parse_mode"] = pass_meta.get("parse_mode")
+                    pass_record["provider"] = pass_meta.get("provider", "")
+                    pass_record["bedrock_model_id"] = pass_meta.get("bedrock_model_id", "")
                     pass_record["incoming_keys"] = sorted(pass_payload.keys())
                     pass_record["missing_after_pass"] = missing_after
                     pass_records.append(pass_record)
@@ -763,6 +803,7 @@ class ExtractionEngine:
                 break
 
         if not combined_payload:
+            self._last_pass_records = list(pass_records)
             return None
 
         LOGGER.debug(
@@ -787,6 +828,7 @@ class ExtractionEngine:
             "passes": pass_records,
             "target_fields": active_target_fields,
         }
+        self._last_pass_records = list(pass_records)
         return combined_payload, llm_meta
 
     @staticmethod
@@ -802,8 +844,7 @@ class ExtractionEngine:
     def _execute_family_pass(
         self,
         *,
-        client: Any,
-        types_mod: Any,
+        api_key: str,
         filename: str,
         brand: str,
         indication: str,
@@ -833,16 +874,17 @@ class ExtractionEngine:
             )
 
         selector_enabled = bool(pass_cfg.get("use_selector", True))
+        field_rules = self._rules_for_fields(family_target_fields)
         if selector_enabled:
             selector_map, selector_meta = self._run_evidence_selector(
-                client=client,
-                types_mod=types_mod,
+                api_key=api_key,
                 filename=filename,
                 brand=brand,
                 indication=indication,
                 pass_name=pass_name,
                 target_fields=family_target_fields,
                 field_packets=field_packets,
+                field_rules=field_rules,
             )
         else:
             selector_map = {
@@ -884,6 +926,7 @@ class ExtractionEngine:
             target_fields=family_target_fields,
             llm_context=llm_context,
             pass_name=f"{pass_name}:{family_name}",
+            field_rules=field_rules,
         )
 
         LOGGER.info(
@@ -898,9 +941,8 @@ class ExtractionEngine:
             len(prompt),
         )
 
-        call_out = self._call_gemini_json(
-            client=client,
-            types_mod=types_mod,
+        call_out = self._call_llm_json(
+            api_key=api_key,
             prompt=prompt,
             target_fields=family_target_fields,
         )
@@ -911,10 +953,10 @@ class ExtractionEngine:
             "prompt_chars": len(prompt),
         }
 
-    def _call_gemini_json(
+    def _call_llm_json(
         self,
-        client: Any,
-        types_mod: Any,
+        *,
+        api_key: str,
         prompt: str,
         target_fields: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -937,38 +979,18 @@ class ExtractionEngine:
             "required": [],
         }
         try:
-            started = time.perf_counter()
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types_mod.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    temperature=0.0,
-                ),
+            call_out = call_llm_json(
+                model_name=self.model_name,
+                api_key=api_key,
+                prompt=prompt,
+                schema=schema,
+                temperature=0.0,
+                min_delay_seconds=self.llm_call_delay_seconds,
+                provider_override=self.model_provider_override,
             )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            candidate_count = len(getattr(response, "candidates", []) or [])
-
-            payload: dict[str, Any] | None = None
-            parse_mode = "none"
-            raw_text = ""
-            if hasattr(response, "parsed") and isinstance(
-                getattr(response, "parsed"), dict
-            ):
-                payload = getattr(response, "parsed")
-                parse_mode = "parsed_attr"
-            else:
-                try:
-                    raw_text = str(getattr(response, "text", "") or "")
-                except Exception:  # noqa: BLE001
-                    raw_text = ""
-                if raw_text.strip():
-                    payload = self._parse_json_loose(raw_text)
-                    parse_mode = "text_json"
-
-            if payload is None:
+            if call_out is None:
                 return None
+            payload, meta = call_out
 
             canonical_payload = self._canonicalize_payload(payload)
             filtered_payload = {
@@ -977,30 +999,27 @@ class ExtractionEngine:
             if not filtered_payload:
                 filtered_payload = canonical_payload
 
-            meta = {
-                "candidate_count": candidate_count,
-                "usage_metadata": self._safe_model_dump(
-                    getattr(response, "usage_metadata", None)
-                ),
-                "latency_ms": latency_ms,
-                "parse_mode": parse_mode,
-                "prompt_chars": len(prompt),
-                "response_text_chars": len(raw_text),
-            }
             return filtered_payload, meta
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning(
+                "LLM field extraction call failed | model=%s | error=%s:%s",
+                self.model_name,
+                exc.__class__.__name__,
+                exc,
+            )
             return None
 
     def _run_evidence_selector(
         self,
-        client: Any,
-        types_mod: Any,
+        *,
+        api_key: str,
         filename: str,
         brand: str,
         indication: str,
         pass_name: str,
         target_fields: list[str],
         field_packets: dict[str, dict[str, Any]],
+        field_rules: dict[str, str] | None = None,
     ) -> tuple[dict[str, list[str]], dict[str, Any]]:
         default_map = {
             field_name: [
@@ -1016,10 +1035,10 @@ class ExtractionEngine:
             pass_name=pass_name,
             target_fields=target_fields,
             field_packets=field_packets,
+            field_rules=field_rules or {},
         )
-        call_out = self._call_gemini_selector_json(
-            client=client,
-            types_mod=types_mod,
+        call_out = self._call_llm_selector_json(
+            api_key=api_key,
             prompt=selector_prompt,
             target_fields=target_fields,
         )
@@ -1087,10 +1106,10 @@ class ExtractionEngine:
             )
         return selection_map, meta
 
-    def _call_gemini_selector_json(
+    def _call_llm_selector_json(
         self,
-        client: Any,
-        types_mod: Any,
+        *,
+        api_key: str,
         prompt: str,
         target_fields: list[str],
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -1116,57 +1135,35 @@ class ExtractionEngine:
             "required": ["selections"],
         }
         try:
-            started = time.perf_counter()
-            response = client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types_mod.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_json_schema=schema,
-                    temperature=0.0,
-                ),
+            call_out = call_llm_json(
+                model_name=self.model_name,
+                api_key=api_key,
+                prompt=prompt,
+                schema=schema,
+                temperature=0.0,
+                min_delay_seconds=self.llm_call_delay_seconds,
+                provider_override=self.model_provider_override,
             )
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            candidate_count = len(getattr(response, "candidates", []) or [])
-            payload: dict[str, Any] | None = None
-            parse_mode = "none"
-            raw_text = ""
-            if hasattr(response, "parsed") and isinstance(
-                getattr(response, "parsed"), dict
-            ):
-                payload = getattr(response, "parsed")
-                parse_mode = "parsed_attr"
-            else:
-                try:
-                    raw_text = str(getattr(response, "text", "") or "")
-                except Exception:  # noqa: BLE001
-                    raw_text = ""
-                if raw_text.strip():
-                    payload = self._parse_json_loose(raw_text)
-                    parse_mode = "text_json"
-            if payload is None:
+            if call_out is None:
                 return None
+            payload, meta = call_out
             filtered = self._normalize_selector_payload(
                 payload=payload,
                 target_fields=target_fields,
                 field_packets={},
             )
-            meta = {
-                "candidate_count": candidate_count,
-                "usage_metadata": self._safe_model_dump(
-                    getattr(response, "usage_metadata", None)
-                ),
-                "latency_ms": latency_ms,
-                "parse_mode": parse_mode,
-                "prompt_chars": len(prompt),
-                "response_text_chars": len(raw_text),
-            }
             return {
                 "selections": [
                     {"field": k, "snippet_ids": v} for k, v in filtered.items()
                 ]
             }, meta
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning(
+                "LLM selector call failed | model=%s | error=%s:%s",
+                self.model_name,
+                exc.__class__.__name__,
+                exc,
+            )
             return None
 
     def _normalize_selector_payload(
@@ -1429,10 +1426,12 @@ class ExtractionEngine:
         penalty = 0.0
         for marker in NEGATIVE_SNIPPET_KEYWORDS:
             if marker in text_norm:
-                penalty += 0.21
+                penalty += 0.35
         for marker in GLOBAL_NOISE_KEYWORDS:
             if marker in text_norm:
-                penalty += 0.26
+                penalty += 0.45
+        if re.search(r"\b\d{1,3}\(\d{1,3}\):\d{1,5}\b", text_norm):
+            penalty += 0.28
         if len(text) > 1500:
             penalty += 0.30
         if len(text) < 35:
@@ -1578,8 +1577,12 @@ class ExtractionEngine:
             else:
                 score -= 0.35
         elif field_name == "Age":
-            if re.search(r"\b(age|years?|older|adult|pediatric)\b", text_norm):
+            if re.search(r"\b(age|years?|older|adult|pediatric|adolescent)\b", text_norm):
                 score += 0.30
+            else:
+                score -= 0.30
+            if re.search(r"\b\d{1,3}\(\d{1,3}\):\d{1,5}\b", text_norm):
+                score -= 0.35
         elif field_name == "Specialist Types":
             if any(
                 k in text_norm
@@ -1596,27 +1599,75 @@ class ExtractionEngine:
             else:
                 score -= 0.55
         elif field_name == "Quantity Limits":
-            if any(
+            has_qty_marker = any(
                 k in text_norm
                 for k in [
                     "quantity",
                     "limit",
                     "days supply",
-                    "per",
-                    "every",
                     "syringe",
                     "vial",
                     "injector",
+                    "autoinjector",
+                    "pen",
+                    "every",
+                    "within the first",
+                ]
+            )
+            has_qty_numeric = bool(
+                re.search(
+                    r"\b\d+\s*(vials?|syringes?|pens?|autoinjectors?|weeks?|days?|mg|ml)\b",
+                    text_norm,
+                )
+            )
+            if has_qty_marker:
+                score += 0.36
+            else:
+                score -= 0.40
+            if has_qty_numeric:
+                score += 0.20
+            else:
+                score -= 0.20
+            if any(
+                k in text_norm
+                for k in [
+                    "tb test",
+                    "tuberculosis",
+                    "therapeutic failure",
+                    "contraindication",
                 ]
             ):
-                score += 0.30
-            else:
-                score -= 0.28
+                score -= 0.30
         elif field_name in {
             "Step Therapy Requirements Documented in Policy",
             "Number of Steps through Brands",
             "Number of Steps through Generic",
         }:
+            has_step_strong = any(
+                k in text_norm
+                for k in [
+                    "step therapy",
+                    "therapeutic failure",
+                    "intolerance",
+                    "contraindication",
+                    "must try",
+                    "all of the following",
+                    "trial",
+                    "trial and failure",
+                    "tried and failed",
+                ]
+            )
+            has_step_weak = any(k in text_norm for k in ["preferred", "non-preferred"])
+            has_dosing_noise = any(
+                k in text_norm
+                for k in ["dosage", "dose", "mg", "ml", "every 8 weeks", "every 12 weeks"]
+            )
+            if has_step_strong:
+                score += 0.38
+            elif has_step_weak:
+                score -= 0.10
+            else:
+                score -= 0.34
             if any(
                 k in text_norm
                 for k in [
@@ -1628,9 +1679,9 @@ class ExtractionEngine:
                     "trial",
                 ]
             ):
-                score += 0.32
-            else:
-                score -= 0.22
+                score += 0.20
+            if has_dosing_noise and not has_step_strong:
+                score -= 0.32
 
         if "table header:" in text_norm and field_name in {
             "Specialist Types",
@@ -1679,10 +1730,10 @@ class ExtractionEngine:
                     field_name, str(snippet.get("text", ""))
                 )
                 was_truncated = False
-                if len(cleaned_text) > 760:
-                    cut = cleaned_text[:760]
+                if len(cleaned_text) > 520:
+                    cut = cleaned_text[:520]
                     sentence_cut = cut.rfind(". ")
-                    if sentence_cut > 260:
+                    if sentence_cut > 200:
                         cut = cut[: sentence_cut + 1]
                     cleaned_text = cut.strip()
                     was_truncated = True
@@ -1712,7 +1763,7 @@ class ExtractionEngine:
                 used_chars += row_chars
                 used_snippets += 1
                 rows.append(row)
-                if len(rows) >= 5:
+                if len(rows) >= 4:
                     break
 
             if rows:
@@ -1983,6 +2034,8 @@ class ExtractionEngine:
 
         if field_name in YES_NO_FIELDS:
             norm = normalize_key(text)
+            if norm in {"na", "n/a", "notapplicable", "not applicable"}:
+                return "not_found", True
             if norm in {"yes", "true", "y"}:
                 return "Yes", True
             if norm in {"no", "false", "n"}:
@@ -1994,6 +2047,9 @@ class ExtractionEngine:
             return "not_found", False
 
         if field_name in INT_FIELDS:
+            norm_text = normalize_key(text)
+            if norm_text in {"na", "notapplicable", "not applicable"}:
+                return "not_found", True
             intval = self._extract_int(text)
             if intval is None or intval < 0:
                 return "not_found", False
@@ -2008,10 +2064,9 @@ class ExtractionEngine:
             return int(intval), True
 
         if field_name == "Age":
+            age_norm = normalize_key(text)
             intval = self._extract_int(text)
             if intval is None:
-                if "adult" in normalize_key(text):
-                    return ">=18", True
                 return "not_found", False
             return f">={int(intval)}", True
 
@@ -2216,6 +2271,7 @@ class ExtractionEngine:
         pass_name: str,
         target_fields: list[str],
         field_packets: dict[str, dict[str, Any]],
+        field_rules: dict[str, str],
     ) -> str:
         selector_context: dict[str, Any] = {}
         for field_name in target_fields:
@@ -2250,6 +2306,7 @@ class ExtractionEngine:
             "Required JSON format:\n"
             '{"selections":[{"field":"Age","snippet_ids":["id1","id2"],"reason":"optional"}]}\n\n'
             f"Target Fields:\n{json.dumps(target_fields, ensure_ascii=True)}\n\n"
+            f"Field Rules JSON:\n{json.dumps(field_rules, ensure_ascii=True)}\n\n"
             f"Field Packet Candidates JSON:\n{json.dumps(selector_context, ensure_ascii=True)}"
         )
 
@@ -2261,6 +2318,7 @@ class ExtractionEngine:
         target_fields: list[str],
         llm_context: dict[str, Any],
         pass_name: str,
+        field_rules: dict[str, str],
     ) -> str:
         return (
             "You extract Prior Authorization policy fields from provided evidence snippets only.\n"
@@ -2277,5 +2335,6 @@ class ExtractionEngine:
             "6) Never infer a field from a different field's snippet packet.\n"
             "7) Do not use references/background text unless it directly states criteria.\n\n"
             f"Target Fields:\n{json.dumps(target_fields, ensure_ascii=True)}\n\n"
+            f"Field Rules JSON:\n{json.dumps(field_rules, ensure_ascii=True)}\n\n"
             f"Evidence Context JSON:\n{json.dumps(llm_context, ensure_ascii=True)}"
         )

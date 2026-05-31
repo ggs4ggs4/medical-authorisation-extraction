@@ -4,6 +4,7 @@ import re
 from typing import Any
 
 from pa_policy_extraction.models import ExtractionResult, ValidationIssue, ValidationReport
+from pa_policy_extraction.utils.text import normalize_key
 
 YES_NO_FIELDS = {"Step through-Phototherapy", "TB Test required", "Reauthorization Required"}
 MONTH_FIELDS = {"Initial Authorization Duration(in-months)", "Reauthorization Duration(in-months)"}
@@ -44,7 +45,10 @@ class DeterministicValidator:
             if name in YES_NO_FIELDS and value not in {"Yes", "No", "not_found"}:
                 issues.append(_issue(name, "schema", "error", "invalid_yes_no", f"Invalid yes/no value: {value}"))
             if name in INT_FIELDS:
-                if not isinstance(value, int):
+                normalized = normalize_key(str(value))
+                if normalized in {"not_found", "na", "n/a", "none", ""}:
+                    pass
+                elif not isinstance(value, int):
                     issues.append(_issue(name, "schema", "error", "invalid_integer", f"Expected integer, got {value}"))
                 elif value < 0:
                     issues.append(_issue(name, "schema", "error", "negative_integer", f"Integer must be non-negative, got {value}"))

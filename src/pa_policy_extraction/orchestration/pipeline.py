@@ -51,7 +51,12 @@ class PipelineRunner:
         self.chunk_builder = ChunkSectionBuilder(config.chunking)
         self.dict_builder = DictionaryBuilder(enable_rxnorm=config.runtime.enable_rxnorm)
         self.validator = DeterministicValidator()
-        self.critic = LLMCriticAgent(model_name=config.models.adjudicator)
+        self.critic = LLMCriticAgent(
+            model_name=config.models.adjudicator,
+            model_provider_override=config.models.llama_provider,
+            tool_call_max_workers=config.parallelism.critic_tool_call_max_workers,
+            llm_call_delay_seconds=config.parallelism.llm_call_delay_seconds,
+        )
         self.fact_graph_builder = FactGraphBuilder()
         self.scorer = AccessScorer(config.scoring)
         self.outputs_dir = ensure_dir(config.paths.outputs_dir)
@@ -94,6 +99,22 @@ class PipelineRunner:
             },
         )
         self.workbook_ingestor.write_artifacts(workbook, self.report_dir)
+        workbook_field_rules = workbook.business_rules_registry.get("field_rules", {})
+        self.critic.set_field_rules(workbook_field_rules)
+        rules_consistency = workbook.business_rules_registry.get("consistency", {})
+        write_json(self.report_dir / "rules_consistency.json", rules_consistency)
+        self._append_stage_log(
+            stage="business_rules_consistency",
+            payload=rules_consistency,
+        )
+        missing_rule_fields = rules_consistency.get("missing_rules_for_output_fields", [])
+        unknown_rule_fields = rules_consistency.get("unknown_rule_fields", [])
+        if missing_rule_fields or unknown_rule_fields:
+            LOGGER.warning(
+                "Business rule consistency mismatch | missing_output_rules=%s | unknown_workbook_rules=%s",
+                ",".join(missing_rule_fields),
+                ",".join(unknown_rule_fields),
+            )
 
         indexed_targets = list(enumerate(workbook.submissions))
         if mode == "one":
@@ -132,6 +153,18 @@ class PipelineRunner:
                 "row_range": {
                     "start_row": start_row,
                     "end_row": end_row,
+                },
+                "parallelism": {
+                    "row_batch_size": self.config.parallelism.row_batch_size,
+                    "row_max_workers": self.config.parallelism.row_max_workers,
+                    "extraction_family_max_workers": self.config.parallelism.extraction_family_max_workers,
+                    "critic_tool_call_max_workers": self.config.parallelism.critic_tool_call_max_workers,
+                    "llm_call_delay_seconds": self.config.parallelism.llm_call_delay_seconds,
+                },
+                "models": {
+                    "primary_extractor": self.config.models.primary_extractor,
+                    "adjudicator": self.config.models.adjudicator,
+                    "llama_provider": self.config.models.llama_provider,
                 },
             },
         )
@@ -273,8 +306,9 @@ class PipelineRunner:
         score_rows: list[dict[str, Any]] = []
         unresolved_rows: list[dict[str, Any]] = []
 
-        for batch_start in range(0, len(indexed_targets), 2):
-            batch_targets = indexed_targets[batch_start : batch_start + 2]
+        row_batch_size = max(1, int(self.config.parallelism.row_batch_size))
+        for batch_start in range(0, len(indexed_targets), row_batch_size):
+            batch_targets = indexed_targets[batch_start : batch_start + row_batch_size]
             LOGGER.info(
                 "Processing row batch %s-%s / %s",
                 batch_start + 1,
@@ -297,7 +331,12 @@ class PipelineRunner:
 
             batch_outputs: dict[int, tuple[SubmissionRow, dict[str, Any]]] = {}
             if pending:
-                workers = max(1, min(2, len(pending)))
+                workers = max(1, min(int(self.config.parallelism.row_max_workers), len(pending)))
+                LOGGER.info(
+                    "Row batch parallel plan | rows=%s | workers=%s",
+                    len(pending),
+                    workers,
+                )
                 with ThreadPoolExecutor(max_workers=workers) as executor:
                     futures = {
                         executor.submit(
@@ -391,6 +430,10 @@ class PipelineRunner:
             alias_registry=self.alias_registry,
             enable_llm=self.config.runtime.enable_llm,
             model_name=self.config.models.primary_extractor,
+            model_provider_override=self.config.models.llama_provider,
+            family_max_workers=self.config.parallelism.extraction_family_max_workers,
+            llm_call_delay_seconds=self.config.parallelism.llm_call_delay_seconds,
+            field_rules=workbook.business_rules_registry.get("field_rules", {}),
         )
         index = self.doc_retrieval_indexes[target.filename]
         aliases = self.alias_map_flat.get(target.brand, [target.brand])
@@ -799,10 +842,12 @@ class PipelineRunner:
 
 def _coerce_result_row(raw_fields: dict[str, Any]) -> dict[str, Any]:
     row = {}
+    required_not_found_fields = set(OUTPUT_COLUMNS) - {"Filename", "Brand", "Access Score"}
     for col in OUTPUT_COLUMNS:
         val = raw_fields.get(col, "")
-        if val == "not_found":
-            val = ""
+        if col in required_not_found_fields:
+            if val is None or str(val).strip() == "":
+                val = "not_found"
         row[col] = val
     # Ensure integer columns are numeric where possible.
     for col in ["Number of Steps through Brands", "Number of Steps through Generic", "Access Score"]:

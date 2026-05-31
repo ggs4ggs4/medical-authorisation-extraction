@@ -134,13 +134,16 @@ class DictionaryBuilder:
             rxnorm_ids: list[str] = []
             if canonical_brand in KNOWN_GENERIC_MAP:
                 for generic in KNOWN_GENERIC_MAP[canonical_brand]:
-                    generic_aliases.add(generic)
+                    if _is_reasonable_alias(generic) and not _is_noise_alias(generic):
+                        generic_aliases.add(generic)
 
             if self.rx_client is not None:
                 aliases, rx_ids = self.rx_client.lookup(canonical_brand)
                 rxnorm_ids.extend(rx_ids)
                 for alias in aliases:
                     if alias.lower() == canonical_brand.lower():
+                        continue
+                    if not _is_reasonable_alias(alias) or _is_noise_alias(alias):
                         continue
                     if _looks_generic(alias):
                         generic_aliases.add(alias)
@@ -163,7 +166,13 @@ class DictionaryBuilder:
                         concept.source_layers.append("pdf_mined")
 
             concept.generic_names = sorted({normalize_space(x) for x in generic_aliases if x})
-            concept.aliases = sorted({normalize_space(x) for x in concept.aliases + concept.generic_names if x})
+            concept.aliases = sorted(
+                {
+                    normalize_space(x)
+                    for x in concept.aliases + concept.generic_names
+                    if x and not _is_noise_alias(x)
+                }
+            )
             concept.rxnorm_ids = sorted(set(rxnorm_ids))
 
             concepts[concept_id] = concept
@@ -251,12 +260,16 @@ class DictionaryBuilder:
 
 def _looks_generic(alias: str) -> bool:
     alias = normalize_space(alias)
+    if _is_noise_alias(alias):
+        return False
     # Most generics in this domain end in mab / tinib / retin.
-    generic_suffixes = ("mab", "nib", "mumab", "zumab", "retin", "tinib")
+    generic_suffixes = ("mab", "nib", "mumab", "zumab", "retin", "tinib", "mide", "xate", "porine")
     low = alias.lower()
     if any(low.endswith(s) for s in generic_suffixes):
         return True
-    if " " not in alias and low.isalpha() and low == low.lower():
+    if low in {"pegol", "leflunomide", "sulfasalazine", "methotrexate", "cyclosporine", "acitretin"}:
+        return True
+    if " " not in alias and low.isalpha() and low == low.lower() and len(low) >= 8:
         return True
     return False
 
@@ -276,13 +289,47 @@ def _is_reasonable_alias(text: str) -> bool:
         "disease",
         "class",
         "patients",
+        "drug",
+        "dmard",
+        "biologic",
         "drug class",
     )
     if any(b == low or low.startswith(f"{b} ") or low.endswith(f" {b}") for b in bad):
         return False
+    if _is_noise_alias(text):
+        return False
     if len(text.split()) > 4:
         return False
     return True
+
+
+def _is_noise_alias(text: str) -> bool:
+    low = normalize_key(text)
+    if not low:
+        return True
+    noisy_tokens = {
+        "drug",
+        "drugs",
+        "dmard",
+        "dmards",
+        "line",
+        "line-",
+        "yes",
+        "no",
+        "adult",
+        "pediatric",
+        "member",
+        "members",
+        "approval",
+        "criteria",
+    }
+    if low in noisy_tokens:
+        return True
+    if low.startswith("line-"):
+        return True
+    if low.endswith("policy"):
+        return True
+    return False
 
 
 def flatten_alias_registry(alias_registry: dict[str, Any]) -> dict[str, list[str]]:

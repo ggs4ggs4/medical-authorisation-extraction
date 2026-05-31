@@ -10,9 +10,17 @@ runtime:
   enable_llm: true
   enable_dense_retrieval: true
 
+parallelism:
+  row_batch_size: 2
+  row_max_workers: 2
+  extraction_family_max_workers: 3
+  critic_tool_call_max_workers: 3
+  llm_call_delay_seconds: 0.0
+
 models:
-  primary_extractor: "gemini-2.5-flash"
-  adjudicator: "gemini-2.5-flash"
+  primary_extractor: "llama-3.3-70b-versatile"
+  adjudicator: "llama-3.3-70b-versatile"
+  llama_provider: "groq"
   dense_model: "sentence-transformers/all-MiniLM-L6-v2"
 
 retrieval:
@@ -24,9 +32,9 @@ retrieval:
   page_window: 2
 
 chunking:
-  min_chunk_words: 120
-  max_chunk_words: 320
-  overlap_words: 50
+  min_chunk_words: 90
+  max_chunk_words: 240
+  overlap_words: 40
 
 scoring:
   penalty_brand_step_first: 10

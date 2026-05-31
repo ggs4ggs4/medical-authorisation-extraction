@@ -216,7 +216,8 @@ class EvidenceGraphBuilder:
             )
             for idx, row in enumerate(table.rows):
                 row_text = " | ".join(row)
-                row_id = f"{table_id}::row::{idx}::{short_hash(row_text)}"
+                row_chunk_id = f"{table_id}::row::{idx}::{short_hash(row_text)}"
+                row_id = f"{table_id}::graph_row::{idx}::{short_hash(row_text)}"
                 nodes[row_id] = GraphNode(
                     node_id=row_id,
                     node_type="TableRow",
@@ -225,7 +226,7 @@ class EvidenceGraphBuilder:
                     section_id=section_id,
                     text=row_text[:300],
                     confidence=0.8,
-                    metadata={"row_index": idx},
+                    metadata={"row_index": idx, "row_chunk_id": row_chunk_id},
                 )
                 edges.append(
                     GraphEdge(
@@ -250,6 +251,19 @@ class EvidenceGraphBuilder:
                         section_id=section_id,
                         confidence="layout_inferred",
                         weight=0.75,
+                        provenance={"source": "table_context"},
+                    )
+                )
+                edges.append(
+                    GraphEdge(
+                        source=section_id,
+                        target=row_id,
+                        edge_type="section_has_table_row",
+                        filename=filename,
+                        page=table.page,
+                        section_id=section_id,
+                        confidence="layout_inferred",
+                        weight=0.7,
                         provenance={"source": "table_context"},
                     )
                 )
@@ -323,6 +337,32 @@ class EvidenceGraphBuilder:
                     provenance={"source_layer": mention.source_layer, "pattern": mention.matched_pattern},
                 )
             )
+            edges.append(
+                GraphEdge(
+                    source=entity_node_id,
+                    target=span_id,
+                    edge_type="entity_mentioned_in_span",
+                    filename=filename,
+                    page=mention.page,
+                    section_id=chunk_map.get(mention.chunk_id).section_id if mention.chunk_id in chunk_map else None,
+                    confidence="deterministic" if mention.source_layer == "deterministic" else "model_suggested",
+                    weight=max(0.6, min(1.0, mention.confidence)),
+                    provenance={"source_layer": mention.source_layer, "pattern": mention.matched_pattern},
+                )
+            )
+            edges.append(
+                GraphEdge(
+                    source=entity_node_id,
+                    target=mention.chunk_id,
+                    edge_type="entity_evidence_in_chunk",
+                    filename=filename,
+                    page=mention.page,
+                    section_id=chunk_map.get(mention.chunk_id).section_id if mention.chunk_id in chunk_map else None,
+                    confidence="deterministic" if mention.source_layer == "deterministic" else "model_suggested",
+                    weight=max(0.65, min(1.0, mention.confidence + 0.05)),
+                    provenance={"source_layer": mention.source_layer, "pattern": mention.matched_pattern},
+                )
+            )
         return len(unique_entity_nodes)
 
     @staticmethod
@@ -347,6 +387,19 @@ class EvidenceGraphBuilder:
                         source=brand_key,
                         target=generic_key,
                         edge_type="brand_has_generic_alias",
+                        filename=filename,
+                        page=None,
+                        section_id=None,
+                        confidence="deterministic",
+                        weight=1.0,
+                        provenance={"source": "alias_registry", "generic": generic},
+                    )
+                )
+                edges.append(
+                    GraphEdge(
+                        source=generic_key,
+                        target=brand_key,
+                        edge_type="generic_alias_for_brand",
                         filename=filename,
                         page=None,
                         section_id=None,
