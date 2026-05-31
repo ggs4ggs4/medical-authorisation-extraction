@@ -345,6 +345,8 @@ RETRIEVAL_ROUTE_PRIORITIES = {
 PASS_PLAN = [
     {
         "name": "pass1_broad",
+        "enabled": True,
+        "use_selector": False,
         "max_snippets_per_family": 7,
         "max_snippets_per_field": 4,
         "max_total_snippets": 40,
@@ -352,6 +354,8 @@ PASS_PLAN = [
     },
     {
         "name": "pass2_targeted",
+        "enabled": True,
+        "use_selector": False,
         "max_snippets_per_family": 9,
         "max_snippets_per_field": 4,
         "max_total_snippets": 34,
@@ -359,6 +363,8 @@ PASS_PLAN = [
     },
     {
         "name": "pass3_recovery",
+        "enabled": False,
+        "use_selector": False,
         "max_snippets_per_family": 11,
         "max_snippets_per_field": 5,
         "max_total_snippets": 46,
@@ -387,7 +393,9 @@ class ExtractionEngine:
         indication: str,
         packets_by_family: dict[str, dict[str, Any]],
         packets_by_field: dict[str, dict[str, Any]] | None = None,
+        target_fields: list[str] | None = None,
     ) -> ExtractionResult:
+        active_target_fields = self._resolve_target_fields(target_fields)
         heuristic_result = self.heuristic.extract_all_fields(
             filename, brand, indication, packets_by_family
         )
@@ -403,10 +411,11 @@ class ExtractionEngine:
             "fallback_reason": "",
             "field_sources": {},
             "llm_fields_used_count": 0,
-            "heuristic_fields_used_count": len(TARGET_FIELDS),
+            "heuristic_fields_used_count": len(active_target_fields),
             "fallback_reason_detail": "",
             "llm_diagnostics": {},
             "llm_passes": [],
+            "target_fields": active_target_fields,
         }
 
         if not self.enable_llm:
@@ -427,6 +436,7 @@ class ExtractionEngine:
             packets_by_family,
             packets_by_field=packets_by_field,
             api_key=api_key,
+            target_fields=active_target_fields,
         )
         trace["llm_called"] = True
         trace["llm_diagnostics"] = dict(self._last_llm_diagnostics)
@@ -501,12 +511,14 @@ class ExtractionEngine:
         packets_by_family: dict[str, dict[str, Any]],
         packets_by_field: dict[str, dict[str, Any]] | None,
         api_key: str,
+        target_fields: list[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         diagnostics: dict[str, Any] = {
             "model": self.model_name,
             "filename": filename,
             "brand": brand,
             "packet_families": sorted(packets_by_family.keys()),
+            "target_fields": self._resolve_target_fields(target_fields),
         }
 
         try:
@@ -532,6 +544,7 @@ class ExtractionEngine:
                 indication=indication,
                 packets_by_family=packets_by_family,
                 packets_by_field=packets_by_field,
+                target_fields=target_fields,
             )
             if llm_out is None:
                 diagnostics["failure_reason"] = "no_successful_llm_pass"
@@ -567,7 +580,9 @@ class ExtractionEngine:
         indication: str,
         packets_by_family: dict[str, dict[str, Any]],
         packets_by_field: dict[str, dict[str, Any]] | None = None,
+        target_fields: list[str] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        active_target_fields = self._resolve_target_fields(target_fields)
         combined_payload: dict[str, Any] = {}
         pass_records: list[dict[str, Any]] = []
         usage_passes: list[Any] = []
@@ -578,13 +593,18 @@ class ExtractionEngine:
         parse_modes: list[str] = []
 
         for pass_cfg in PASS_PLAN:
-            missing_fields = self._fields_still_missing(combined_payload)
+            if not bool(pass_cfg.get("enabled", True)):
+                continue
+            missing_fields = self._fields_still_missing(
+                combined_payload,
+                target_fields=active_target_fields,
+            )
             if pass_cfg["name"] == "pass1_broad":
-                target_fields = list(TARGET_FIELDS)
+                pass_target_fields = list(active_target_fields)
             else:
-                target_fields = list(missing_fields)
+                pass_target_fields = list(missing_fields)
 
-            if not target_fields:
+            if not pass_target_fields:
                 break
 
             LOGGER.debug(
@@ -593,10 +613,10 @@ class ExtractionEngine:
                 brand,
                 pass_cfg["name"],
                 len(missing_fields),
-                ",".join(target_fields),
+                ",".join(pass_target_fields),
             )
 
-            grouped_targets = self._group_fields_by_family(target_fields)
+            grouped_targets = self._group_fields_by_family(pass_target_fields)
             family_jobs: list[tuple[str, list[str]]] = []
             for family_name, family_fields in grouped_targets:
                 family_target_fields = [f for f in family_fields if f in missing_fields]
@@ -637,7 +657,10 @@ class ExtractionEngine:
                             "target_fields": family_target_fields,
                             "success": False,
                             "failure_reason": f"family_pass_exception:{exc.__class__.__name__}",
-                            "missing_after_pass": self._fields_still_missing(combined_payload),
+                            "missing_after_pass": self._fields_still_missing(
+                                combined_payload,
+                                target_fields=active_target_fields,
+                            ),
                         }
                         pass_records.append(pass_record)
                         LOGGER.warning(
@@ -674,7 +697,8 @@ class ExtractionEngine:
                         pass_record["success"] = False
                         pass_record["failure_reason"] = "request_or_parse_failure"
                         pass_record["missing_after_pass"] = self._fields_still_missing(
-                            combined_payload
+                            combined_payload,
+                            target_fields=active_target_fields,
                         )
                         pass_records.append(pass_record)
                         LOGGER.warning(
@@ -693,7 +717,10 @@ class ExtractionEngine:
                         target_fields=family_target_fields,
                     )
 
-                    missing_after = self._fields_still_missing(combined_payload)
+                    missing_after = self._fields_still_missing(
+                        combined_payload,
+                        target_fields=active_target_fields,
+                    )
                     total_latency += int(pass_meta.get("latency_ms") or 0)
                     total_candidates += int(pass_meta.get("candidate_count") or 0)
                     total_prompt_chars += int(pass_meta.get("prompt_chars") or 0)
@@ -729,7 +756,10 @@ class ExtractionEngine:
                         len(missing_after),
                     )
 
-            if not self._fields_still_missing(combined_payload):
+            if not self._fields_still_missing(
+                combined_payload,
+                target_fields=active_target_fields,
+            ):
                 break
 
         if not combined_payload:
@@ -740,7 +770,12 @@ class ExtractionEngine:
             filename,
             brand,
             len(combined_payload),
-            ",".join(self._fields_still_missing(combined_payload)),
+            ",".join(
+                self._fields_still_missing(
+                    combined_payload,
+                    target_fields=active_target_fields,
+                )
+            ),
         )
         llm_meta = {
             "candidate_count": total_candidates,
@@ -750,6 +785,7 @@ class ExtractionEngine:
             "prompt_chars": total_prompt_chars,
             "response_text_chars": total_response_chars,
             "passes": pass_records,
+            "target_fields": active_target_fields,
         }
         return combined_payload, llm_meta
 
@@ -796,16 +832,36 @@ class ExtractionEngine:
                 max_snippets_per_field=int(pass_cfg["max_snippets_per_field"]),
             )
 
-        selector_map, selector_meta = self._run_evidence_selector(
-            client=client,
-            types_mod=types_mod,
-            filename=filename,
-            brand=brand,
-            indication=indication,
-            pass_name=pass_name,
-            target_fields=family_target_fields,
-            field_packets=field_packets,
-        )
+        selector_enabled = bool(pass_cfg.get("use_selector", True))
+        if selector_enabled:
+            selector_map, selector_meta = self._run_evidence_selector(
+                client=client,
+                types_mod=types_mod,
+                filename=filename,
+                brand=brand,
+                indication=indication,
+                pass_name=pass_name,
+                target_fields=family_target_fields,
+                field_packets=field_packets,
+            )
+        else:
+            selector_map = {
+                field_name: [
+                    str(s.get("canonical_id", ""))
+                    for s in field_packets.get(field_name, {}).get("snippets", [])[:2]
+                ]
+                for field_name in family_target_fields
+            }
+            selector_meta = {
+                "success": False,
+                "failure_reason": "selector_disabled",
+                "selected_total": sum(len(v) for v in selector_map.values()),
+                "missing_fields": [f for f in family_target_fields if not selector_map.get(f)],
+                "latency_ms": 0,
+                "candidate_count": 0,
+                "prompt_chars": 0,
+                "response_text_chars": 0,
+            }
 
         llm_context, ctx_stats = self._build_llm_context(
             field_packets=field_packets,
@@ -1166,9 +1222,14 @@ class ExtractionEngine:
                 ][:3]
         return out
 
-    def _fields_still_missing(self, payload: dict[str, Any]) -> list[str]:
+    def _fields_still_missing(
+        self,
+        payload: dict[str, Any],
+        target_fields: list[str] | None = None,
+    ) -> list[str]:
+        active_target_fields = self._resolve_target_fields(target_fields)
         missing: list[str] = []
-        for field_name in TARGET_FIELDS:
+        for field_name in active_target_fields:
             if field_name not in payload:
                 missing.append(field_name)
                 continue
@@ -1178,6 +1239,17 @@ class ExtractionEngine:
             if (not valid) or self._is_semantic_missing(normalized):
                 missing.append(field_name)
         return missing
+
+    @staticmethod
+    def _resolve_target_fields(target_fields: list[str] | None) -> list[str]:
+        if not target_fields:
+            return list(TARGET_FIELDS)
+        allowed = set(TARGET_FIELDS)
+        out: list[str] = []
+        for field_name in target_fields:
+            if field_name in allowed and field_name not in out:
+                out.append(field_name)
+        return out or list(TARGET_FIELDS)
 
     def _merge_pass_payload(
         self,

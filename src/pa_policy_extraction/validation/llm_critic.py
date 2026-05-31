@@ -6,11 +6,12 @@ import json
 import re
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
 from pa_policy_extraction.extraction.extractor import TARGET_FIELDS
-from pa_policy_extraction.models import ExtractionResult, SubmissionRow, ValidationReport
+from pa_policy_extraction.models import ExtractionResult, FieldValue, SubmissionRow, ValidationReport
 from pa_policy_extraction.retrieval.retriever import (
     PARAMETER_ENTITY_TYPES,
     PARAMETER_QUERIES,
@@ -57,7 +58,26 @@ TOOL_NAMES = {
 
 STATUS_RANK = {"fail": 0, "warn": 1, "pass": 2}
 CRITIC_BATCH_SIZE = 4
+CRITIC_TOOL_CALL_MAX_WORKERS = 6
+FAMILY_BATCH_ORDER = [
+    "age",
+    "step",
+    "quantity",
+    "specialist",
+    "tb",
+    "authorization",
+    "reauthorization",
+]
 MISSING_VALUES = {"not_found", "na", "n/a", "none", ""}
+YES_NO_FIELDS = {"Step through-Phototherapy", "TB Test required", "Reauthorization Required"}
+INT_FIELDS = {"Number of Steps through Brands", "Number of Steps through Generic"}
+MONTH_FIELDS = {"Initial Authorization Duration(in-months)", "Reauthorization Duration(in-months)"}
+FIELD_VALUE_LIMITS = {
+    "Step Therapy Requirements Documented in Policy": 1800,
+    "Quantity Limits": 700,
+    "Specialist Types": 240,
+    "Reauthorization Requirements Documented in Policy": 2200,
+}
 FALLBACK_FIELD_SOURCES = {
     "heuristic_when_llm_not_found",
     "heuristic_missing_llm_key",
@@ -246,11 +266,11 @@ class LLMCriticAgent:
             open_questions=open_questions,
             repair=repair,
         )
-        target_batches = self._batch_fields(target_fields, batch_size=CRITIC_BATCH_SIZE)
+        target_batches = self._batch_fields_by_family(target_fields)
         report["target_field_batches"] = target_batches
         line_log.append(
             "batch_plan: "
-            f"target_fields={len(target_fields)}, batches={len(target_batches)}, batch_size={CRITIC_BATCH_SIZE}"
+            f"target_fields={len(target_fields)}, batches={len(target_batches)}, mode=family_grouped"
         )
         if not target_batches:
             report["skip_reason"] = "no_target_fields_for_critic"
@@ -279,6 +299,7 @@ class LLMCriticAgent:
                 "plan": {},
                 "tool_calls": [],
                 "supplemental_snippets_by_family": {},
+                "column_rewrites": {},
                 "field_decisions": {},
                 "accepted_fields": [],
                 "quality_compare": {},
@@ -313,17 +334,26 @@ class LLMCriticAgent:
                 report["batch_runs"].append(batch_report)
                 continue
 
+            scheduled_tool_calls = tool_calls[: self.max_tool_calls]
+            tool_workers = max(1, min(CRITIC_TOOL_CALL_MAX_WORKERS, len(scheduled_tool_calls)))
+            batch_report["tool_parallel_workers"] = tool_workers
+            line_log.append(
+                "tool_parallel_plan: "
+                f"batch={batch_index}, calls={len(scheduled_tool_calls)}, workers={tool_workers}"
+            )
+
             supplemental_by_family: dict[str, list[dict[str, Any]]] = defaultdict(list)
             call_logs: list[dict[str, Any]] = []
-            for call in tool_calls[: self.max_tool_calls]:
-                result = self._execute_tool_call(
-                    call=call,
-                    target=target,
-                    brand_aliases=brand_aliases,
-                    index=index,
-                    open_questions=batch_open_questions or current_open_questions,
-                    fact_row_snapshot=fact_row_snapshot,
-                )
+            call_results = self._execute_tool_calls_parallel(
+                calls=scheduled_tool_calls,
+                target=target,
+                brand_aliases=brand_aliases,
+                index=index,
+                open_questions=batch_open_questions or current_open_questions,
+                fact_row_snapshot=fact_row_snapshot,
+                max_workers=tool_workers,
+            )
+            for call_idx, result in enumerate(call_results, start=1):
                 call_log = result.get("log", {})
                 call_logs.append(call_log)
                 aggregate_call_logs.append(call_log)
@@ -331,7 +361,7 @@ class LLMCriticAgent:
                     supplemental_by_family[family].extend(snippets)
                 line_log.append(
                     "tool_call: "
-                    f"batch={batch_index}, tool={call_log.get('tool','')}, status={call_log.get('status','')}, "
+                    f"batch={batch_index}, idx={call_idx}, tool={call_log.get('tool','')}, status={call_log.get('status','')}, "
                     f"families={','.join(call_log.get('families', []))}, snippets_added={call_log.get('snippets_added', 0)}"
                 )
 
@@ -365,21 +395,39 @@ class LLMCriticAgent:
                 base_maps=current_evidence_maps,
                 supplemental_by_family=supplemental_by_family,
             )
-            candidate_extraction = extractor.extract(
-                filename=target.filename,
-                brand=target.brand,
-                indication=current_extraction.indication,
-                packets_by_family=augmented_packets,
+            candidate_fields, rewrite_logs = self._rewrite_fields_with_selected_evidence(
+                api_key=api_key,
+                target=target,
+                extraction=current_extraction,
+                packets=augmented_packets,
+                target_fields=batch_fields,
+            )
+            batch_report["column_rewrites"] = rewrite_logs
+            line_log.append(
+                "column_rewrite_summary: "
+                f"batch={batch_index}, candidates={len(candidate_fields)}, fields={','.join(sorted(candidate_fields.keys()))}"
+            )
+            if not candidate_fields:
+                batch_report["skip_reason"] = "no_valid_column_rewrites"
+                line_log.append(f"batch_skip: index={batch_index}, reason=no_valid_column_rewrites")
+                report["batch_runs"].append(batch_report)
+                continue
+
+            candidate_extraction = self._apply_candidate_fields(
+                base_extraction=current_extraction,
+                candidate_fields=candidate_fields,
+                target_fields=batch_fields,
             )
             candidate_validation = validator.validate(candidate_extraction, augmented_evidence_maps)
             candidate_repair = propose_repair_actions(candidate_validation)
 
+            patched_fields = [field_name for field_name in batch_fields if field_name in candidate_fields]
             merged_extraction, field_decisions = self._merge_candidate_fields(
                 base_extraction=current_extraction,
                 candidate_extraction=candidate_extraction,
                 base_validation=current_validation,
                 candidate_validation=candidate_validation,
-                target_fields=batch_fields,
+                target_fields=patched_fields,
             )
             merged_validation = validator.validate(merged_extraction, augmented_evidence_maps)
             merged_repair = propose_repair_actions(merged_validation)
@@ -1057,6 +1105,88 @@ class LLMCriticAgent:
                 out.append(family)
         return out
 
+    def _execute_tool_calls_parallel(
+        self,
+        *,
+        calls: list[dict[str, Any]],
+        target: SubmissionRow,
+        brand_aliases: list[str],
+        index: DocumentRetrievalIndex,
+        open_questions: list[dict[str, Any]],
+        fact_row_snapshot: dict[str, Any],
+        max_workers: int,
+    ) -> list[dict[str, Any]]:
+        if not calls:
+            return []
+        workers = max(1, min(max_workers, len(calls)))
+        if workers == 1:
+            return [
+                self._execute_tool_call(
+                    call=call,
+                    target=target,
+                    brand_aliases=brand_aliases,
+                    index=index,
+                    open_questions=open_questions,
+                    fact_row_snapshot=fact_row_snapshot,
+                )
+                for call in calls
+            ]
+
+        ordered_results: list[dict[str, Any] | None] = [None] * len(calls)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_map = {
+                executor.submit(
+                    self._execute_tool_call,
+                    call=call,
+                    target=target,
+                    brand_aliases=brand_aliases,
+                    index=index,
+                    open_questions=open_questions,
+                    fact_row_snapshot=fact_row_snapshot,
+                ): idx
+                for idx, call in enumerate(calls)
+            }
+            for future in as_completed(future_map):
+                idx = future_map[future]
+                call = calls[idx]
+                try:
+                    ordered_results[idx] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    ordered_results[idx] = {
+                        "snippets_by_family": {},
+                        "log": {
+                            "tool": str(call.get("tool", "")),
+                            "arguments": call.get("arguments", {}),
+                            "resolved_arguments": {},
+                            "status": "error",
+                            "error": f"parallel_wrapper_exception:{exc.__class__.__name__}:{exc}",
+                            "snippets_added": 0,
+                            "families": [],
+                        },
+                    }
+
+        out: list[dict[str, Any]] = []
+        for idx, maybe_result in enumerate(ordered_results):
+            if isinstance(maybe_result, dict):
+                out.append(maybe_result)
+                continue
+            call = calls[idx]
+            out.append(
+                {
+                    "snippets_by_family": {},
+                    "log": {
+                        "tool": str(call.get("tool", "")),
+                        "arguments": call.get("arguments", {}),
+                        "resolved_arguments": {},
+                        "status": "error",
+                        "error": "parallel_wrapper_missing_result",
+                        "snippets_added": 0,
+                        "families": [],
+                    },
+                }
+            )
+        return out
+
     def _execute_tool_call(
         self,
         *,
@@ -1244,6 +1374,406 @@ class LLMCriticAgent:
             out[family] = emap
         return out
 
+    def _rewrite_fields_with_selected_evidence(
+        self,
+        *,
+        api_key: str,
+        target: SubmissionRow,
+        extraction: ExtractionResult,
+        packets: dict[str, dict[str, Any]],
+        target_fields: list[str],
+    ) -> tuple[dict[str, FieldValue], dict[str, dict[str, Any]]]:
+        candidate_fields: dict[str, FieldValue] = {}
+        logs: dict[str, dict[str, Any]] = {}
+        for field_name in target_fields:
+            base_field = extraction.fields.get(field_name)
+            if base_field is None:
+                logs[field_name] = {"status": "skip", "reason": "missing_base_field"}
+                continue
+            snippet_pool = self._build_field_snippet_pool(
+                field_name=field_name,
+                packets=packets,
+                max_candidates=12,
+            )
+            if not snippet_pool:
+                logs[field_name] = {"status": "skip", "reason": "empty_snippet_pool"}
+                continue
+
+            selected_ids, select_meta = self._select_evidence_ids_for_field(
+                api_key=api_key,
+                target=target,
+                field_name=field_name,
+                old_value=base_field.value,
+                snippets=snippet_pool,
+            )
+            selected_set = set(selected_ids)
+            selected_snippets = [s for s in snippet_pool if str(s.get("canonical_id", "")) in selected_set]
+            if not selected_snippets:
+                selected_snippets = snippet_pool[:2]
+
+            rewritten_raw, rewrite_meta = self._rewrite_field_value_from_selected(
+                api_key=api_key,
+                target=target,
+                field_name=field_name,
+                old_value=base_field.value,
+                selected_snippets=selected_snippets,
+            )
+            normalized_value, valid = self._normalize_rewritten_value(
+                field_name=field_name,
+                raw_value=rewritten_raw,
+            )
+            if not valid:
+                logs[field_name] = {
+                    "status": "skip",
+                    "reason": "invalid_rewrite_value",
+                    "selected_ids": selected_ids,
+                    "selection_meta": select_meta,
+                    "rewrite_meta": rewrite_meta,
+                    "rewritten_raw_preview": normalize_space(str(rewritten_raw))[:160],
+                }
+                continue
+
+            candidate_field = self._build_candidate_field_from_selected(
+                field_name=field_name,
+                value=normalized_value,
+                base_field=base_field,
+                selected_snippets=selected_snippets,
+            )
+            candidate_fields[field_name] = candidate_field
+            logs[field_name] = {
+                "status": "ok",
+                "selected_ids": selected_ids,
+                "selected_count": len(selected_snippets),
+                "selection_meta": select_meta,
+                "rewrite_meta": rewrite_meta,
+                "old_value_preview": self._value_preview(base_field.value),
+                "new_value_preview": self._value_preview(candidate_field.value),
+            }
+        return candidate_fields, logs
+
+    def _apply_candidate_fields(
+        self,
+        *,
+        base_extraction: ExtractionResult,
+        candidate_fields: dict[str, FieldValue],
+        target_fields: list[str],
+    ) -> ExtractionResult:
+        merged_fields = copy.deepcopy(base_extraction.fields)
+        for field_name in target_fields:
+            candidate = candidate_fields.get(field_name)
+            if candidate is None:
+                continue
+            merged_fields[field_name] = candidate
+        raw_output = copy.deepcopy(base_extraction.raw_output)
+        if not isinstance(raw_output, dict):
+            raw_output = {}
+        raw_output["critic_column_rewrite"] = {
+            "target_fields": target_fields,
+            "candidate_fields": sorted(candidate_fields.keys()),
+        }
+        return ExtractionResult(
+            filename=base_extraction.filename,
+            brand=base_extraction.brand,
+            indication=base_extraction.indication,
+            fields=merged_fields,
+            model_name=base_extraction.model_name,
+            raw_output=raw_output,
+        )
+
+    def _build_field_snippet_pool(
+        self,
+        *,
+        field_name: str,
+        packets: dict[str, dict[str, Any]],
+        max_candidates: int = 12,
+    ) -> list[dict[str, Any]]:
+        family = FIELD_FAMILY.get(field_name, "")
+        packet = packets.get(family, {})
+        if not isinstance(packet, dict):
+            return []
+        snippets = packet.get("snippets", [])
+        if not isinstance(snippets, list):
+            return []
+        ranked = sorted(
+            [s for s in snippets if isinstance(s, dict)],
+            key=lambda s: float(s.get("retrieval_score", 0.0) or 0.0),
+            reverse=True,
+        )
+        return _dedupe_snippets(ranked, limit=max_candidates)
+
+    def _select_evidence_ids_for_field(
+        self,
+        *,
+        api_key: str,
+        target: SubmissionRow,
+        field_name: str,
+        old_value: Any,
+        snippets: list[dict[str, Any]],
+    ) -> tuple[list[str], dict[str, Any]]:
+        allowed_ids = [str(s.get("canonical_id", "")) for s in snippets if str(s.get("canonical_id", ""))]
+        fallback = allowed_ids[:2]
+        if not allowed_ids:
+            return [], {"mode": "fallback", "reason": "no_allowed_ids"}
+        try:
+            from google import genai
+            from google.genai import types
+        except Exception:
+            return fallback, {"mode": "fallback", "reason": "genai_unavailable"}
+
+        snippet_rows = []
+        for snippet in snippets[:12]:
+            snippet_rows.append(
+                {
+                    "id": str(snippet.get("canonical_id", "")),
+                    "page": int(snippet.get("page", 0) or 0),
+                    "section_type": str(snippet.get("section_type", "unknown")),
+                    "text": normalize_space(str(snippet.get("text", "")))[:420],
+                }
+            )
+        prompt = (
+            "You are selecting evidence snippets for a single field.\n"
+            "Return only snippet ids that are directly useful for this field.\n"
+            "No ranking, no explanations outside JSON.\n\n"
+            f"Row: filename={target.filename}, brand={target.brand}\n"
+            f"Field: {field_name}\n"
+            f"Current value (may be wrong): {json.dumps(old_value, ensure_ascii=True)}\n"
+            f"Candidate snippets: {json.dumps(snippet_rows, ensure_ascii=True)}\n\n"
+            "Return JSON: {\"selected_ids\": [\"id1\", \"id2\", ...]}"
+        )
+        schema = {
+            "type": "object",
+            "properties": {
+                "selected_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["selected_ids"],
+        }
+        try:
+            client = genai.Client(api_key=api_key)
+            started = time.perf_counter()
+            response = client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=schema,
+                    temperature=0.0,
+                ),
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            payload: dict[str, Any] | None = None
+            parse_mode = "none"
+            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
+                payload = getattr(response, "parsed")
+                parse_mode = "parsed_attr"
+            else:
+                payload = self._parse_json_loose(str(getattr(response, "text", "") or ""))
+                parse_mode = "text_json"
+            if not isinstance(payload, dict):
+                return fallback, {"mode": "fallback", "reason": "selection_unparsed", "latency_ms": latency_ms}
+            raw_ids = payload.get("selected_ids", [])
+            if not isinstance(raw_ids, list):
+                raw_ids = []
+            selected: list[str] = []
+            allowed = set(allowed_ids)
+            for raw_id in raw_ids:
+                sid = str(raw_id).strip()
+                if sid and sid in allowed and sid not in selected:
+                    selected.append(sid)
+                if len(selected) >= 5:
+                    break
+            if not selected:
+                selected = fallback
+                mode = "fallback"
+                reason = "selection_empty"
+            else:
+                mode = "llm"
+                reason = ""
+            return selected, {
+                "mode": mode,
+                "reason": reason,
+                "latency_ms": latency_ms,
+                "parse_mode": parse_mode,
+                "candidate_count": len(getattr(response, "candidates", []) or []),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return fallback, {"mode": "fallback", "reason": f"selection_exception:{exc.__class__.__name__}"}
+
+    def _rewrite_field_value_from_selected(
+        self,
+        *,
+        api_key: str,
+        target: SubmissionRow,
+        field_name: str,
+        old_value: Any,
+        selected_snippets: list[dict[str, Any]],
+    ) -> tuple[Any, dict[str, Any]]:
+        if not selected_snippets:
+            return "not_found", {"mode": "fallback", "reason": "no_selected_snippets"}
+        try:
+            from google import genai
+            from google.genai import types
+        except Exception:
+            return "not_found", {"mode": "fallback", "reason": "genai_unavailable"}
+
+        snippet_rows = []
+        for snippet in selected_snippets[:6]:
+            snippet_rows.append(
+                {
+                    "id": str(snippet.get("canonical_id", "")),
+                    "page": int(snippet.get("page", 0) or 0),
+                    "section_type": str(snippet.get("section_type", "unknown")),
+                    "text": normalize_space(str(snippet.get("text", "")))[:760],
+                }
+            )
+        rule = self._field_rewrite_rule(field_name)
+        prompt = (
+            "You rewrite exactly one field from selected evidence.\n"
+            "The current value may be correct or incorrect. Replace only if evidence supports it.\n"
+            "If evidence is insufficient, return not_found.\n\n"
+            f"Row: filename={target.filename}, brand={target.brand}\n"
+            f"Field: {field_name}\n"
+            f"Rule: {rule}\n"
+            f"Current value (may be wrong): {json.dumps(old_value, ensure_ascii=True)}\n"
+            f"Selected snippets: {json.dumps(snippet_rows, ensure_ascii=True)}\n\n"
+            "Return JSON only: {\"value\": \"...\"}"
+        )
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+        }
+        try:
+            client = genai.Client(api_key=api_key)
+            started = time.perf_counter()
+            response = client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_json_schema=schema,
+                    temperature=0.0,
+                ),
+            )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            payload: dict[str, Any] | None = None
+            parse_mode = "none"
+            if hasattr(response, "parsed") and isinstance(getattr(response, "parsed"), dict):
+                payload = getattr(response, "parsed")
+                parse_mode = "parsed_attr"
+            else:
+                payload = self._parse_json_loose(str(getattr(response, "text", "") or ""))
+                parse_mode = "text_json"
+            if not isinstance(payload, dict):
+                return "not_found", {"mode": "fallback", "reason": "rewrite_unparsed", "latency_ms": latency_ms}
+            return payload.get("value", "not_found"), {
+                "mode": "llm",
+                "latency_ms": latency_ms,
+                "parse_mode": parse_mode,
+                "candidate_count": len(getattr(response, "candidates", []) or []),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return "not_found", {"mode": "fallback", "reason": f"rewrite_exception:{exc.__class__.__name__}"}
+
+    def _normalize_rewritten_value(self, *, field_name: str, raw_value: Any) -> tuple[Any, bool]:
+        text = normalize_space(str(raw_value))
+        norm = normalize_key(text)
+        if norm in MISSING_VALUES:
+            return "not_found", True
+        if field_name in YES_NO_FIELDS:
+            if norm in {"yes", "y", "true", "required"}:
+                return "Yes", True
+            if norm in {"no", "n", "false", "notrequired", "not_required"}:
+                return "No", True
+            if "yes" in norm or "required" in norm:
+                return "Yes", True
+            if "no" in norm or "not required" in text.lower():
+                return "No", True
+            return "not_found", False
+        if field_name in INT_FIELDS:
+            match = re.search(r"\d{1,2}", text)
+            if not match:
+                return "not_found", False
+            try:
+                value = int(match.group(0))
+            except Exception:  # noqa: BLE001
+                return "not_found", False
+            if value < 0:
+                return "not_found", False
+            return value, True
+        if field_name in MONTH_FIELDS:
+            match = re.search(r"\d{1,2}", text)
+            if not match:
+                return "not_found", True
+            try:
+                value = int(match.group(0))
+            except Exception:  # noqa: BLE001
+                return "not_found", False
+            if value < 0:
+                return "not_found", False
+            return value, True
+        if field_name == "Age":
+            m = re.search(r">=\s*(\d{1,2})", text)
+            if not m:
+                m = re.search(r"\b(\d{1,2})\b", text)
+            if not m:
+                return "not_found", False
+            return f">={int(m.group(1))}", True
+        max_len = int(FIELD_VALUE_LIMITS.get(field_name, 1200))
+        cleaned = normalize_space(text)
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip()
+        if not cleaned:
+            return "not_found", True
+        return cleaned, True
+
+    @staticmethod
+    def _build_candidate_field_from_selected(
+        *,
+        field_name: str,
+        value: Any,
+        base_field: FieldValue,
+        selected_snippets: list[dict[str, Any]],
+    ) -> FieldValue:
+        pages: list[int] = []
+        quotes: list[str] = []
+        for snippet in selected_snippets:
+            page = snippet.get("page")
+            try:
+                page_num = int(page)
+            except Exception:  # noqa: BLE001
+                page_num = 0
+            if page_num > 0:
+                pages.append(page_num)
+            text = normalize_space(str(snippet.get("text", "")))
+            if text:
+                quotes.append(text[:260])
+        return FieldValue(
+            field_name=field_name,
+            value=value,
+            evidence_pages=sorted(set(pages))[:10] or list(base_field.evidence_pages),
+            evidence_quotes=quotes[:3] or list(base_field.evidence_quotes),
+            scope=base_field.scope,
+            confidence="medium" if pages else "low",
+            flags=list(base_field.flags),
+            notes="critic_column_rewrite",
+        )
+
+    @staticmethod
+    def _field_rewrite_rule(field_name: str) -> str:
+        if field_name in YES_NO_FIELDS:
+            return "Output exactly one of: Yes, No, not_found."
+        if field_name in INT_FIELDS:
+            return "Output a non-negative integer count only. Use not_found if unclear."
+        if field_name in MONTH_FIELDS:
+            return "Output an integer month count only. Use not_found if unclear."
+        if field_name == "Age":
+            return "Output in format >=N (for example >=18). Use not_found if unclear."
+        if field_name == "Specialist Types":
+            return "Output specialist types as semicolon-separated text. Keep concise."
+        if field_name == "Quantity Limits":
+            return "Output concise quantity limit text only (dosing/units/frequency)."
+        return "Output concise field value text grounded in selected snippets only."
+
     def _resolve_target_fields_for_critic(
         self,
         *,
@@ -1300,6 +1830,22 @@ class LLMCriticAgent:
         out: list[list[str]] = []
         for idx in range(0, len(fields), max(1, batch_size)):
             out.append(fields[idx : idx + max(1, batch_size)])
+        return out
+
+    def _batch_fields_by_family(self, fields: list[str]) -> list[list[str]]:
+        if not fields:
+            return []
+        selected_set = set(fields)
+        selected = [field_name for field_name in TARGET_FIELDS if field_name in selected_set]
+        out: list[list[str]] = []
+        for family in FAMILY_BATCH_ORDER:
+            family_fields = [f for f in selected if FIELD_FAMILY.get(f, "") == family]
+            if family_fields:
+                out.append(family_fields)
+        used = {field for batch in out for field in batch}
+        leftovers = [f for f in selected if f not in used]
+        for field_name in leftovers:
+            out.append([field_name])
         return out
 
     def _subset_open_questions(self, *, open_questions: list[dict[str, Any]], target_fields: list[str]) -> list[dict[str, Any]]:

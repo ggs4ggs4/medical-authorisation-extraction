@@ -11,8 +11,8 @@ runtime:
   enable_dense_retrieval: true
 
 models:
-  primary_extractor: "gemini-2.5-flash-lite"
-  adjudicator: "gemini-2.5-flash-lite"
+  primary_extractor: "gemini-2.5-flash"
+  adjudicator: "gemini-2.5-flash"
   dense_model: "sentence-transformers/all-MiniLM-L6-v2"
 
 retrieval:
