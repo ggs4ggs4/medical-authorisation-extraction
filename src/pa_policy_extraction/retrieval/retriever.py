@@ -4,7 +4,7 @@ import logging
 import math
 import re
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -23,6 +23,14 @@ NEURAL_MAX_CHUNK_CHARS = 1800
 NEURAL_BATCH_SIZE = 64
 NEURAL_MAX_CHUNKS_PER_DOC = 3200
 
+HYBRID_WEIGHT_BM25 = 0.50
+HYBRID_WEIGHT_NEURAL = 0.44
+ENTITY_MATCH_BONUS = 0.035
+ENTITY_MISS_PENALTY = -0.012
+BACKGROUND_SECTION_PENALTY = -0.06
+GRAPH_HYBRID_AGREEMENT_BONUS = 0.03
+FUSION_LEAD_EXTRA = 4
+
 
 PARAMETER_QUERIES = {
     "age": "age years older adult pediatric plaque psoriasis indication",
@@ -34,10 +42,42 @@ PARAMETER_QUERIES = {
     "reauthorization": "reauthorization renewal continuation positive clinical response recertification duration",
 }
 
+PARAMETER_QUERY_VARIANTS = {
+    "age": [
+        "age eligibility minimum age years of age",
+        "adult patients 18 years or older",
+        "pediatric adolescent child years of age",
+    ],
+    "step": [
+        "step therapy trial failure intolerance contraindication",
+        "preferred product non-preferred biologic systemic therapy",
+    ],
+    "quantity": [
+        "quantity limit ql days supply dose limit",
+        "vial syringe pen loading dose maintenance",
+    ],
+    "specialist": [
+        "specialist requirement consultation",
+        "dermatologist rheumatologist gastroenterologist",
+    ],
+    "tb": [
+        "tb test tuberculosis latent tb screening",
+        "igra tuberculin testing",
+    ],
+    "authorization": [
+        "initial authorization length of authorization",
+        "approved for months initial request",
+    ],
+    "reauthorization": [
+        "reauthorization renewal continuation criteria",
+        "positive clinical response recertification duration",
+    ],
+}
+
 PARAMETER_ENTITY_TYPES = {
-    "age": {"age_eligibility", "brand_drug", "generic_drug"},
-    "step": {"step_requirement_signal", "therapy", "brand_drug", "generic_drug"},
-    "quantity": {"quantity_limit", "brand_drug", "generic_drug"},
+    "age": {"age_eligibility"},
+    "step": {"step_requirement_signal", "therapy"},
+    "quantity": {"quantity_limit"},
     "specialist": {"specialist_type"},
     "tb": {"tb_test"},
     "authorization": {"authorization_duration"},
@@ -65,6 +105,7 @@ class EvidenceMap:
     coverage_status: str
     continuation_links: list[dict[str, Any]]
     conflicts: list[dict[str, Any]]
+    debug: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +117,7 @@ class EvidenceMap:
             "coverage_status": self.coverage_status,
             "continuation_links": self.continuation_links,
             "conflicts": self.conflicts,
+            "debug": self.debug,
         }
 
 
@@ -158,6 +200,8 @@ class DocumentRetrievalIndex:
     ) -> tuple[dict[str, float], dict[str, list[str]]]:
         if not query_tokens:
             return {}, {}
+        # Entity affinity is applied as a score adjustment in hybrid fusion; BM25 does not hard-filter by entity type.
+        _ = entity_filters
         query_tf = Counter(query_tokens)
         scores: dict[str, float] = {}
         hits: dict[str, list[str]] = {}
@@ -169,10 +213,6 @@ class DocumentRetrievalIndex:
             chunk = self.chunk_by_id[cid]
             if section_type_filters and chunk.section_type not in section_type_filters:
                 continue
-            if entity_filters:
-                mention_types = {m.entity_type for m in self.chunk_mentions.get(cid, [])}
-                if not (mention_types & entity_filters):
-                    continue
 
             tf = self.doc_term_freqs[idx]
             if not tf:
@@ -345,11 +385,83 @@ class DocumentRetrievalIndex:
         entity_filters: set[str] | None = None,
         section_type_filters: set[str] | None = None,
         top_k: int = 30,
+        debug: dict[str, Any] | None = None,
     ) -> list[RetrievalCandidate]:
         entity_filters = entity_filters or set()
         section_type_filters = section_type_filters or set()
-        param_hint = PARAMETER_QUERIES.get(parameter_family, "")
-        full_query = normalize_space(f"{brand} {query_text} {param_hint}")
+        query_variants = self._resolve_query_variants(
+            parameter_family=parameter_family,
+            query_text=query_text,
+        )
+        merged: dict[str, RetrievalCandidate] = {}
+        variant_summaries: list[dict[str, Any]] = []
+        for variant in query_variants:
+            partial = self._hybrid_search_single(
+                query_text=variant,
+                brand=brand,
+                entity_filters=entity_filters,
+                section_type_filters=section_type_filters,
+                top_k=top_k,
+            )
+            variant_summaries.append(
+                {
+                    "query": variant,
+                    "candidate_count": len(partial),
+                    "top": [self._candidate_snapshot(c) for c in partial[:6]],
+                }
+            )
+            for candidate in partial:
+                existing = merged.get(candidate.canonical_id)
+                if existing is None:
+                    merged[candidate.canonical_id] = candidate
+                    continue
+
+                existing.retrieval_routes = sorted(
+                    set(existing.retrieval_routes + candidate.retrieval_routes)
+                )
+                existing.keyword_hits = sorted(
+                    set(existing.keyword_hits + candidate.keyword_hits)
+                )
+                existing.entity_hits = sorted(
+                    set(existing.entity_hits + candidate.entity_hits)
+                )
+                existing.entities = sorted(
+                    set(existing.entities + candidate.entities)
+                )
+                # Multi-query merge policy: dedupe and keep max score signals.
+                existing.final_score = max(existing.final_score, candidate.final_score)
+                existing.dense_score = max(existing.dense_score, candidate.dense_score)
+                for key, value in candidate.route_scores.items():
+                    if not isinstance(value, (int, float)):
+                        existing.route_scores[key] = value
+                        continue
+                    prev = existing.route_scores.get(key)
+                    if not isinstance(prev, (int, float)) or float(value) > float(prev):
+                        existing.route_scores[key] = value
+
+        ranked = sorted(merged.values(), key=lambda x: x.final_score, reverse=True)
+        if debug is not None:
+            debug.update(
+                {
+                    "query_variants": query_variants,
+                    "entity_filters": sorted(entity_filters),
+                    "section_type_filters": sorted(section_type_filters),
+                    "variant_results": variant_summaries,
+                    "merged_candidate_count": len(ranked),
+                    "merged_top": [self._candidate_snapshot(c) for c in ranked[:8]],
+                }
+            )
+        return ranked[:top_k]
+
+    def _hybrid_search_single(
+        self,
+        query_text: str,
+        brand: str,
+        entity_filters: set[str],
+        section_type_filters: set[str],
+        top_k: int,
+    ) -> list[RetrievalCandidate]:
+        full_query = normalize_space(f"{brand} {query_text}")
         query_terms = [t for t in _tokenize_for_bm25(full_query) if len(t) > 2]
 
         bm25_scores, keyword_hits = self._bm25_scores(
@@ -358,7 +470,9 @@ class DocumentRetrievalIndex:
             entity_filters=entity_filters,
             top_k=max(top_k, self.cfg.top_k_keyword),
         )
-        neural_scores = self._neural_scores(full_query, top_k=max(top_k, self.cfg.top_k_dense))
+        neural_scores = self._neural_scores(
+            full_query, top_k=max(top_k, self.cfg.top_k_dense)
+        )
 
         candidates: dict[str, RetrievalCandidate] = {}
         all_ids = set(bm25_scores) | set(neural_scores)
@@ -367,16 +481,26 @@ class DocumentRetrievalIndex:
             bm25 = bm25_scores.get(cid, 0.0)
             neural = neural_scores.get(cid, 0.0)
             mention_types = {m.entity_type for m in self.chunk_mentions.get(cid, [])}
-            entity_boost = 0.12 if (entity_filters and mention_types & entity_filters) else 0.0
+            entity_overlap = mention_types & entity_filters if entity_filters else set()
+            entity_boost = (
+                ENTITY_MATCH_BONUS
+                if entity_overlap
+                else (ENTITY_MISS_PENALTY if entity_filters else 0.0)
+            )
             scope_boost = _scope_to_boost(chunk.scope_hint)
-            section_penalty = -0.15 if chunk.section_type in {"background", "references"} else 0.0
-            final = (0.46 * bm25) + (0.44 * neural) + entity_boost + scope_boost + section_penalty
+            section_penalty = (
+                BACKGROUND_SECTION_PENALTY
+                if chunk.section_type in {"background", "references"}
+                else 0.0
+            )
+            base = (HYBRID_WEIGHT_BM25 * bm25) + (HYBRID_WEIGHT_NEURAL * neural)
+            final = base + entity_boost + scope_boost + section_penalty
             routes = []
             if bm25 > 0:
                 routes.append("bm25")
             if neural > 0:
                 routes.append("neural")
-            if entity_boost > 0:
+            if entity_overlap:
                 routes.append("entity")
             candidates[cid] = RetrievalCandidate(
                 canonical_id=cid,
@@ -389,7 +513,13 @@ class DocumentRetrievalIndex:
                 scope_hint=chunk.scope_hint,
                 entities=sorted(mention_types),
                 retrieval_routes=routes,
-                route_scores={"bm25": bm25, "neural": neural, "entity_boost": entity_boost},
+                route_scores={
+                    "bm25": bm25,
+                    "neural": neural,
+                    "hybrid_base": round(base, 6),
+                    "hybrid": round(final, 6),
+                    "entity_boost": entity_boost,
+                },
                 graph_paths=[],
                 dense_score=neural,
                 keyword_hits=keyword_hits.get(cid, []),
@@ -398,8 +528,37 @@ class DocumentRetrievalIndex:
                 kept_reason="hybrid",
             )
 
-        ranked = sorted(candidates.values(), key=lambda x: x.final_score, reverse=True)[:top_k]
-        return ranked
+        ranked = sorted(candidates.values(), key=lambda x: x.final_score, reverse=True)
+        return ranked[:top_k]
+
+    @staticmethod
+    def _resolve_query_variants(parameter_family: str, query_text: str) -> list[str]:
+        raw = normalize_space(query_text)
+        if not raw:
+            return []
+        default_query = normalize_space(PARAMETER_QUERIES.get(parameter_family, ""))
+        use_variants = (
+            parameter_family in PARAMETER_QUERY_VARIANTS
+            and default_query
+            and normalize_key(raw) == normalize_key(default_query)
+        )
+        source = (
+            PARAMETER_QUERY_VARIANTS.get(parameter_family, [raw])
+            if use_variants
+            else [raw]
+        )
+        out: list[str] = []
+        seen: set[str] = set()
+        for query in source:
+            q = normalize_space(query)
+            if not q:
+                continue
+            key = normalize_key(q)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(q)
+        return out or [raw]
 
     def build_evidence_map(
         self,
@@ -408,6 +567,9 @@ class DocumentRetrievalIndex:
         brand_aliases: list[str],
     ) -> EvidenceMap:
         brand_nodes = self._find_brand_nodes(brand_aliases)
+        route_pool_extra = max(4, self.cfg.top_k_final // 2)
+        graph_limit = self.cfg.top_k_graph + route_pool_extra
+        hybrid_limit = self.cfg.top_k_keyword + route_pool_extra
         graph_hits: list[dict[str, Any]] = []
         for node_id in brand_nodes[:6]:
             graph_hits.extend(
@@ -416,24 +578,27 @@ class DocumentRetrievalIndex:
                     target_types={"Chunk", "EvidenceSpan", "Section", "TableRow"},
                     max_depth=5,
                     parameter_family=parameter_family,
-                    top_k=25,
+                    top_k=max(25, graph_limit),
                 )
             )
-        graph_hits = sorted(graph_hits, key=lambda x: x["score"], reverse=True)[: self.cfg.top_k_graph]
+        graph_hits = sorted(graph_hits, key=lambda x: x["score"], reverse=True)[:graph_limit]
 
         graph_candidates = self._graph_hits_to_candidates(graph_hits)
 
         entity_filters = PARAMETER_ENTITY_TYPES.get(parameter_family, set())
+        query_text = PARAMETER_QUERIES.get(parameter_family, parameter_family)
+        hybrid_debug: dict[str, Any] = {}
         hybrid = self.hybrid_search(
-            query_text=PARAMETER_QUERIES.get(parameter_family, parameter_family),
+            query_text=query_text,
             brand=brand,
             parameter_family=parameter_family,
             entity_filters=entity_filters,
             section_type_filters=PARAMETER_SECTION_FILTERS.get(parameter_family, set()),
-            top_k=self.cfg.top_k_keyword,
+            top_k=hybrid_limit,
+            debug=hybrid_debug,
         )
-
-        fused = self._fuse_candidates(graph_candidates, hybrid, parameter_family)
+        fusion_debug: dict[str, Any] = {}
+        fused = self._fuse_candidates(graph_candidates, hybrid, parameter_family, debug=fusion_debug)
         required_slots = self._required_slots(parameter_family)
         coverage = self._coverage_status(parameter_family, fused)
         continuation = self._continuation_links(fused)
@@ -482,6 +647,33 @@ class DocumentRetrievalIndex:
             coverage_status=coverage,
             continuation_links=continuation,
             conflicts=conflicts,
+            debug={
+                "brand_nodes": brand_nodes,
+                "query_text": query_text,
+                "query_variants": hybrid_debug.get("query_variants", []),
+                "entity_filters": sorted(entity_filters),
+                "section_type_filters": sorted(PARAMETER_SECTION_FILTERS.get(parameter_family, set())),
+                "limits": {
+                    "graph_limit": graph_limit,
+                    "hybrid_limit": hybrid_limit,
+                    "top_k_final": self.cfg.top_k_final,
+                },
+                "graph": {
+                    "hit_count": len(graph_hits),
+                    "candidate_count": len(graph_candidates),
+                    "top": [self._candidate_snapshot(c) for c in graph_candidates[:8]],
+                },
+                "hybrid": hybrid_debug,
+                "fusion": fusion_debug,
+                "final": {
+                    "coverage_status": coverage,
+                    "required_slots": required_slots,
+                    "continuation_links": continuation,
+                    "conflicts": conflicts,
+                    "selected_count": len(fused),
+                    "selected_top": [self._candidate_snapshot(c) for c in fused[:10]],
+                },
+            },
         )
 
     # Tool-like interfaces used by validator/adjudicator layers.
@@ -620,7 +812,14 @@ class DocumentRetrievalIndex:
         graph_candidates: list[RetrievalCandidate],
         hybrid_candidates: list[RetrievalCandidate],
         parameter_family: str,
+        debug: dict[str, Any] | None = None,
     ) -> list[RetrievalCandidate]:
+        def has_graph_route(candidate: RetrievalCandidate) -> bool:
+            return "graph" in candidate.retrieval_routes
+
+        def has_hybrid_route(candidate: RetrievalCandidate) -> bool:
+            return any(r in {"bm25", "neural", "entity"} for r in candidate.retrieval_routes)
+
         merged: dict[str, RetrievalCandidate] = {}
         for candidate in graph_candidates + hybrid_candidates:
             existing = merged.get(candidate.canonical_id)
@@ -633,26 +832,102 @@ class DocumentRetrievalIndex:
             existing.graph_paths.extend(candidate.graph_paths)
             existing.keyword_hits = sorted(set(existing.keyword_hits + candidate.keyword_hits))
             existing.entity_hits = sorted(set(existing.entity_hits + candidate.entity_hits))
-            existing.final_score = max(existing.final_score, candidate.final_score)
-            if len(routes) >= 2:
-                existing.final_score = round(existing.final_score + 0.08, 6)
+            if has_graph_route(existing) and has_hybrid_route(existing):
+                graph_score = float(existing.route_scores.get("graph", 0.0))
+                hybrid_score = float(existing.route_scores.get("hybrid", 0.0))
+                if hybrid_score <= 0:
+                    hybrid_score = max(existing.final_score, candidate.final_score)
+                existing.final_score = round(
+                    (0.56 * hybrid_score) + (0.44 * graph_score) + GRAPH_HYBRID_AGREEMENT_BONUS,
+                    6,
+                )
+            else:
+                existing.final_score = max(existing.final_score, candidate.final_score)
 
         ranked = sorted(merged.values(), key=lambda x: x.final_score, reverse=True)
-        top = ranked[: self.cfg.top_k_final]
+        if not ranked:
+            return []
+        if debug is not None:
+            debug["ranked_after_merge_count"] = len(ranked)
+            debug["ranked_after_merge_top"] = [self._candidate_snapshot(c) for c in ranked[:12]]
 
-        non_bg = [c for c in top if c.section_type not in {"background", "references"}]
-        if non_bg:
-            top = non_bg + [c for c in top if c.section_type in {"background", "references"}][:1]
-            top = top[: self.cfg.top_k_final]
+        per_route_min = max(1, self.cfg.top_k_final // 2)
+        lead_target = max(self.cfg.top_k_final + FUSION_LEAD_EXTRA, self.cfg.top_k_final)
+        selected: list[RetrievalCandidate] = []
+        selected_ids: set[str] = set()
 
-        # Ensure at least one table chunk is kept for quantity.
+        def add_if_new(candidate: RetrievalCandidate) -> bool:
+            if candidate.canonical_id in selected_ids:
+                return False
+            selected.append(candidate)
+            selected_ids.add(candidate.canonical_id)
+            return True
+
+        def take_by_route(predicate: Any, limit: int) -> None:
+            count = 0
+            for candidate in ranked:
+                if count >= limit:
+                    break
+                if not predicate(candidate):
+                    continue
+                if add_if_new(candidate):
+                    count += 1
+
+        take_by_route(has_graph_route, per_route_min)
+        take_by_route(has_hybrid_route, per_route_min)
+        if debug is not None:
+            debug["route_minimum"] = per_route_min
+            debug["lead_target"] = lead_target
+            debug["selected_after_route_balancing_count"] = len(selected)
+            debug["selected_after_route_balancing"] = [self._candidate_snapshot(c) for c in selected[:12]]
+        for candidate in ranked:
+            if len(selected) >= lead_target:
+                break
+            add_if_new(candidate)
+
+        ordered = selected + [c for c in ranked if c.canonical_id not in selected_ids]
+        non_bg = [c for c in ordered if c.section_type not in {"background", "references"}]
+        bg = [c for c in ordered if c.section_type in {"background", "references"}]
+        ordered = non_bg + bg
+
+        # Ensure at least one table chunk is near the top for quantity extraction.
         if parameter_family == "quantity":
-            has_table = any(c.candidate_type == "table_row" or "table_row_chunk" in c.canonical_id for c in top)
-            if not has_table:
-                table_extra = [c for c in ranked if "table_row_chunk" in c.canonical_id][:1]
-                top.extend(table_extra)
+            has_table_early = any(
+                c.candidate_type == "table_row" or "table_row_chunk" in c.canonical_id
+                for c in ordered[:lead_target]
+            )
+            if not has_table_early:
+                table_candidate = next(
+                    (c for c in ordered if c.candidate_type == "table_row" or "table_row_chunk" in c.canonical_id),
+                    None,
+                )
+                if table_candidate is not None:
+                    ordered = [table_candidate] + [
+                        c for c in ordered if c.canonical_id != table_candidate.canonical_id
+                    ]
+        if debug is not None:
+            debug["ordered_final_count"] = len(ordered)
+            debug["ordered_final_top"] = [self._candidate_snapshot(c) for c in ordered[:12]]
 
-        return top[: self.cfg.top_k_final]
+        return ordered
+
+    @staticmethod
+    def _candidate_snapshot(candidate: RetrievalCandidate) -> dict[str, Any]:
+        text_preview = normalize_space(candidate.text)[:180]
+        return {
+            "canonical_id": candidate.canonical_id,
+            "candidate_type": candidate.candidate_type,
+            "page": candidate.page,
+            "section_id": candidate.section_id,
+            "section_type": candidate.section_type,
+            "scope_hint": candidate.scope_hint,
+            "routes": candidate.retrieval_routes,
+            "final_score": candidate.final_score,
+            "route_scores": candidate.route_scores,
+            "entity_hits": candidate.entity_hits,
+            "keyword_hits": candidate.keyword_hits[:10],
+            "text_preview": text_preview,
+        }
 
     def _graph_hits_to_candidates(self, hits: list[dict[str, Any]]) -> list[RetrievalCandidate]:
         out: list[RetrievalCandidate] = []
@@ -843,10 +1118,10 @@ def _scope_strength_from_path(path: list[str], node_by_id: dict[str, GraphNode])
 
 def _scope_to_boost(scope: str) -> float:
     mapping = {
-        "brand_specific": 0.25,
-        "generic_specific": 0.20,
-        "class_wide_includes_brand": 0.12,
-        "general_policy": 0.03,
+        "brand_specific": 0.10,
+        "generic_specific": 0.08,
+        "class_wide_includes_brand": 0.05,
+        "general_policy": 0.015,
         "unknown": 0.0,
     }
     return mapping.get(scope, 0.0)
